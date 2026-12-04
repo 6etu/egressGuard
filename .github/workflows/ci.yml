@@ -38,7 +38,7 @@ jobs:
         run: |
           set +e
           docker run --rm -d --name egressguard-hard --read-only --cap-drop ALL \
-            --tmpfs /data:rw,noexec,nosuid,size=64m \
+            --tmpfs /data:rw,noexec,nosuid,size=64m,uid=65532,gid=65532,mode=0700 \
             -p 8081:8080 -p 9091:9090 \
             -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci \
             -config /etc/egressguard/config.json -admin-addr 0.0.0.0:9090
