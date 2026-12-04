@@ -25,6 +25,7 @@ import (
 func main() {
 	cfgPath := flag.String("config", "configs/config.json", "path to the policy document")
 	adminAddr := flag.String("admin-addr", "", "override admin listen address (default: config)")
+	caFile := flag.String("ca-file", "", "override ca_file (default: config)")
 	flag.Parse()
 
 	if len(os.Args) > 1 && os.Args[1] == "vault" {
@@ -38,6 +39,9 @@ func main() {
 	}
 	if *adminAddr != "" {
 		cfg.AdminAddr = *adminAddr
+	}
+	if *caFile != "" {
+		cfg.CAFile = *caFile
 	}
 	if cfg.UpstreamInsecureSkipVerify {
 		log.Printf("egressguard: WARNING upstream_insecure_skip_verify is enabled: upstream certificates are NOT verified")
