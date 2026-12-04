@@ -28,8 +28,19 @@ jobs:
       - name: run image
         run: |
           docker run --rm -d --name egressguard -p 8080:8080 -p 9090:9090 \
-            -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci -config /etc/egressguard/config.json
-          sleep 2
-          curl -fsS http://127.0.0.1:9090/healthz
+            -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci \
+            -config /etc/egressguard/config.json -admin-addr 0.0.0.0:9090
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:9090/healthz
           docker logs egressguard
           docker rm -f egressguard
+      # Production posture: read-only rootfs, all capabilities dropped, /data tmpfs.
+      - name: hardened smoke
+        run: |
+          docker run --rm -d --name egressguard-hard --read-only --cap-drop ALL \
+            --tmpfs /data:rw,noexec,nosuid,size=64m \
+            -p 8081:8080 -p 9091:9090 \
+            -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci \
+            -config /etc/egressguard/config.json -admin-addr 0.0.0.0:9090
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:9091/healthz
+          docker logs egressguard-hard
+          docker rm -f egressguard-hard
