@@ -1,0 +1,140 @@
+// Package config loads and validates the single JSON policy document.
+//
+// JSON (not YAML) is used in Phase 1 so the tree has zero external module
+// dependencies and builds offline; the YAML parser (gopkg.in/yaml.v3) lands in
+// Phase 2 together with file watching. JSON stays supported as the canonical,
+// machine-generatable format.
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/egressguard/egressguard/internal/broker"
+	"github.com/egressguard/egressguard/internal/policy"
+)
+
+type Config struct {
+	ListenAddr                 string     `json:"listen_addr"`
+	AdminAddr                  string     `json:"admin_addr"`
+	AdminToken                 string     `json:"admin_token"`
+	CAFile                     string     `json:"ca_file"`
+	AllowedConnectPorts        []int      `json:"allowed_connect_ports"`
+	MaxBodyBytes               int64      `json:"max_body_bytes"`
+	UpstreamTimeoutSeconds     int        `json:"upstream_timeout_seconds"`
+	AllowPrivateNetworks       bool           `json:"allow_private_networks"`
+	UpstreamInsecureSkipVerify bool           `json:"upstream_insecure_skip_verify"`
+	Broker                     BrokerConfig   `json:"broker"`
+	Policy                     policy.Set     `json:"policy"`
+}
+
+// BrokerConfig holds the credential brokering settings. Secrets live in the
+// encrypted vault, never in this document.
+type BrokerConfig struct {
+	Enabled       bool             `json:"enabled"`
+	MasterKeyFile string           `json:"master_key_file"`
+	VaultFile     string           `json:"vault_file"`
+	Bindings      []broker.Binding `json:"bindings"`
+}
+
+// Default returns a safe baseline: loopback admin only, 443 only, 8 MiB bodies.
+func Default() *Config {
+	return &Config{
+		ListenAddr:             ":8080",
+		AdminAddr:              "127.0.0.1:9090",
+		AllowedConnectPorts:    []int{443},
+		MaxBodyBytes:           8 << 20,
+		UpstreamTimeoutSeconds: 30,
+	}
+}
+
+// Timeout is the per-request upstream budget.
+func (c *Config) Timeout() time.Duration {
+	if c.UpstreamTimeoutSeconds <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(c.UpstreamTimeoutSeconds) * time.Second
+}
+
+// Validate fails closed: a config that cannot be parsed or that would widen
+// the egress surface is rejected at boot, never partially applied.
+func (c *Config) Validate() error {
+	if c.ListenAddr == "" {
+		return fmt.Errorf("listen_addr is empty")
+	}
+	if c.AdminAddr == "" {
+		return fmt.Errorf("admin_addr is empty")
+	}
+	if len(c.AllowedConnectPorts) == 0 {
+		return fmt.Errorf("allowed_connect_ports is empty: refusing to start")
+	}
+	for _, p := range c.AllowedConnectPorts {
+		if p <= 0 || p > 65535 {
+			return fmt.Errorf("invalid allowed_connect_ports entry %d", p)
+		}
+	}
+	if c.MaxBodyBytes <= 0 {
+		return fmt.Errorf("max_body_bytes must be > 0")
+	}
+	// A security tool must not silently accept a non-loopback bind with
+	// upstream verification disabled: that combination is a debugging aid and
+	// has no legitimate production use.
+	if c.UpstreamInsecureSkipVerify && !isLoopbackBind(c.ListenAddr) {
+		return fmt.Errorf("upstream_insecure_skip_verify requires a loopback listen_addr, got %q", c.ListenAddr)
+	}
+	if err := c.Policy.Validate(); err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	if c.Broker.Enabled {
+		if c.Broker.MasterKeyFile == "" {
+			return fmt.Errorf("broker: master_key_file is required when enabled")
+		}
+		if c.Broker.VaultFile == "" {
+			return fmt.Errorf("broker: vault_file is required when enabled")
+		}
+		if len(c.Broker.Bindings) == 0 {
+			return fmt.Errorf("broker: enabled with no bindings (fail-closed: nothing would work)")
+		}
+		if err := broker.ValidateBindings(c.Broker.Bindings); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// isLoopbackBind reports whether addr binds only the loopback interface.
+// A wildcard host (":8080", "0.0.0.0:8080") is NOT loopback.
+func isLoopbackBind(addr string) bool {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// Load reads, parses and validates the document.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg := Default()
+	if err := json.Unmarshal(raw, cfg); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", path, err)
+	}
+	return cfg, nil
+}

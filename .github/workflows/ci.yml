@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+      - name: vet
+        run: go vet ./...
+      - name: test (includes SIGHUP reload tests)
+        run: go test ./... -v
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: build image
+        run: docker build -t egressguard:ci .
+      - name: run image
+        run: |
+          docker run --rm -d --name egressguard -p 8080:8080 -p 9090:9090 \
+            -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci -config /etc/egressguard/config.json
+          sleep 2
+          curl -fsS http://127.0.0.1:9090/healthz
+          docker logs egressguard
+          docker rm -f egressguard

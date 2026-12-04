@@ -1,0 +1,419 @@
+// Package proxy is the egress enforcement point: CONNECT + MITM, deny-by-default
+// policy, and structured audit. The order is always policy -> forward; nothing
+// is forwarded before the policy verdict is known (D2, D5).
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/egressguard/egressguard/internal/audit"
+	"github.com/egressguard/egressguard/internal/broker"
+	"github.com/egressguard/egressguard/internal/certcache"
+	"github.com/egressguard/egressguard/internal/config"
+	"github.com/egressguard/egressguard/internal/policy"
+)
+
+// agentHeader carries the write-only sandbox token. It is stripped before the
+// request is forwarded upstream so the token never leaves the proxy.
+const agentHeader = "X-EgressGuard-Agent"
+
+type Proxy struct {
+	cfg       *config.Config
+	pol       atomic.Pointer[policy.Set]
+	certs     *certcache.Cache
+	log       *audit.Logger
+	transport *http.Transport
+	m         *Metrics
+	broker    *broker.Broker
+}
+
+// SetBroker enables credential brokering. A nil broker disables it.
+func (p *Proxy) SetBroker(b *broker.Broker) { p.broker = b }
+
+var errBodyTooLarge = errors.New("request body exceeds max_body_bytes")
+
+// New builds a proxy. It fails (returns error) rather than starting with a
+// half-applied configuration.
+func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	cc, err := certcache.New(cfg.CAFile, 512, 24*time.Hour)
+	if err != nil {
+		return nil, fmt.Errorf("certcache: %w", err)
+	}
+	p := &Proxy{
+		cfg:   cfg,
+		certs: cc,
+		log:   audit.New(logw),
+		m:     &Metrics{},
+	}
+	p.pol.Store(&cfg.Policy)
+	p.transport = &http.Transport{
+		DialContext:           p.dialContext,
+		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.UpstreamInsecureSkipVerify},
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: cfg.Timeout(),
+	}
+	return p, nil
+}
+
+// SetPolicy swaps the policy atomically. A nil set is ignored (fail-closed).
+func (p *Proxy) SetPolicy(s *policy.Set) {
+	if s == nil {
+		return
+	}
+	p.pol.Store(s)
+}
+
+// Metrics exposes the counters for the admin handler.
+func (p *Proxy) Metrics() *Metrics { return p.m }
+
+// CAPool returns the internal trust root to install in the sandbox
+// (ca-certificates), so the sandbox trusts only the MITM CA.
+func (p *Proxy) CAPool() *x509.CertPool { return p.certs.CAPool() }
+
+// Agents returns the active agent names and rules (tokens excluded).
+func (p *Proxy) Agents() []policy.Agent {
+	set := p.pol.Load()
+	out := make([]policy.Agent, 0, len(set.Agents))
+	for _, a := range set.Agents {
+		out = append(out, policy.Agent{Name: a.Name, Rules: a.Rules})
+	}
+	return out
+}
+
+// PolicySnapshot renders the active policy without tokens, for the admin API.
+func (p *Proxy) PolicySnapshot() any {
+	type pubAgent struct {
+		Name  string        `json:"name"`
+		Rules []policy.Rule `json:"rules"`
+	}
+	set := p.pol.Load()
+	out := struct {
+		Agents []pubAgent `json:"agents"`
+	}{}
+	for _, a := range set.Agents {
+		out.Agents = append(out.Agents, pubAgent{Name: a.Name, Rules: a.Rules})
+	}
+	return out
+}
+
+func (p *Proxy) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dialPinned(ctx, network, addr, p.cfg.AllowPrivateNetworks)
+}
+
+func (p *Proxy) portAllowed(port int) bool {
+	for _, a := range p.cfg.AllowedConnectPorts {
+		if a == port {
+			return true
+		}
+	}
+	return false
+}
+
+// ServeHTTP is the entry point for both CONNECT and (refused) clear-text.
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		p.handleConnect(w, r)
+		return
+	}
+	// Amendment (4): clear-text absolute-form HTTP is refused outright. A
+	// clear-text request cannot carry the placeholder safely and cannot be
+	// authenticated, so there is no safe policy to apply.
+	p.m.Requests.Add(1)
+	p.m.Denied.Add(1)
+	p.log.Log(audit.Entry{
+		Agent:   r.Header.Get(agentHeader),
+		Method:  r.Method,
+		Host:    r.Host,
+		Path:    r.URL.RequestURI(),
+		Verdict: "deny_cleartext",
+		Err:     "cleartext HTTP refused; use HTTPS via CONNECT",
+	})
+	http.Error(w, "cleartext HTTP is not permitted; use HTTPS through CONNECT", http.StatusBadRequest)
+}
+
+func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	host, port := splitHostPort(r.Host, 443)
+	agentName := ""
+
+	set := p.pol.Load()
+	agent, ok := set.AgentByToken(r.Header.Get(agentHeader))
+	if !ok {
+		p.denyConnect(w, r, host, port, "", http.StatusForbidden, "deny_unknown_agent", "unknown or missing agent token", start)
+		return
+	}
+	agentName = agent.Name
+
+	if !p.portAllowed(port) {
+		p.denyConnect(w, r, host, port, agentName, http.StatusForbidden, "deny_port",
+			fmt.Sprintf("CONNECT to port %d is not allowed", port), start)
+		return
+	}
+	rule, ok := set.Match(agent, host, port, http.MethodConnect)
+	if !ok {
+		p.denyConnect(w, r, host, port, agentName, http.StatusForbidden, "deny_no_rule",
+			"no allow rule matches this destination", start)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		p.denyConnect(w, r, host, port, agentName, http.StatusInternalServerError, "fail_closed",
+			"hijacking unsupported", start)
+		return
+	}
+	conn, brw, err := hj.Hijack()
+	if err != nil {
+		p.m.FailClosed.Add(1)
+		return
+	}
+	defer conn.Close()
+
+	if _, err := brw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		p.m.FailClosed.Add(1)
+		return
+	}
+	if err := brw.Flush(); err != nil {
+		p.m.FailClosed.Add(1)
+		return
+	}
+
+	tlsCfg, err := p.certs.ConfigFor(host)
+	if err != nil {
+		p.m.FailClosed.Add(1)
+		p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
+			Err: "leaf certificate generation failed", DurationMS: time.Since(start).Milliseconds()})
+		return
+	}
+	tconn := tls.Server(conn, tlsCfg)
+	if err := tconn.HandshakeContext(context.Background()); err != nil {
+		p.m.FailClosed.Add(1)
+		p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
+			Err: "TLS handshake with sandbox failed", DurationMS: time.Since(start).Milliseconds()})
+		return
+	}
+
+	br := bufio.NewReader(tconn)
+	for {
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		reqStart := time.Now()
+		reqHost, reqPort := splitHostPort(req.Host, port)
+		if reqHost == "" {
+			reqHost, reqPort = host, port
+		}
+		if !strings.EqualFold(reqHost, host) {
+			p.m.Requests.Add(1)
+			p.m.Denied.Add(1)
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+				Path: req.URL.RequestURI(), Verdict: "deny_host_mismatch",
+				Err: "request host differs from CONNECT host", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: host mismatch")
+			return
+		}
+
+		// Re-evaluate per request: the policy may have been reloaded between
+		// CONNECT and the first request.
+		set = p.pol.Load()
+		rule, ok = set.Match(agent, reqHost, reqPort, req.Method)
+		if !ok {
+			p.m.Requests.Add(1)
+			p.m.Denied.Add(1)
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+				Path: req.URL.RequestURI(), Verdict: "deny_no_rule",
+				Err: "no allow rule matches method/host", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: no matching egress rule")
+			return
+		}
+
+		// Credential brokering: the body is buffered only when the broker is
+		// active, so a placeholder can be substituted (or the request denied)
+		// before anything leaves the proxy.
+		var (
+			reqBytes []byte
+			outcome  broker.Outcome
+			rawQuery = req.URL.RawQuery
+		)
+		if p.broker != nil {
+			reqBytes, err = readBody(req.Body, p.cfg.MaxBodyBytes)
+			if err != nil {
+				p.m.Requests.Add(1)
+				p.m.FailClosed.Add(1)
+				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+					Path: req.URL.RequestURI(), Verdict: "fail_closed", Err: err.Error()})
+				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
+				return
+			}
+			outcome, rawQuery, reqBytes, err = p.broker.Apply(context.Background(), agentName, req.Method,
+				reqHost, req.URL.Path, rawQuery, req.Header, reqBytes)
+			if err != nil {
+				p.m.Requests.Add(1)
+				p.m.FailClosed.Add(1)
+				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+					Path: req.URL.RequestURI(), Verdict: "fail_closed", Err: err.Error()})
+				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
+				return
+			}
+			if outcome.Denied {
+				p.m.Requests.Add(1)
+				p.m.Denied.Add(1)
+				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+					Path: req.URL.RequestURI(), Verdict: "deny_placeholder", Binding: outcome.BindingID,
+					Placeholder: true, Err: outcome.Reason})
+				writeRaw(tconn, http.StatusForbidden,
+					"forbidden: credential placeholder is not allowed for this destination")
+				return
+			}
+		}
+
+		target := "https://" + req.Host + req.URL.Path
+		if rawQuery != "" {
+			target += "?" + rawQuery
+		}
+		var body *audit.CountingBody
+		if p.broker != nil {
+			body = audit.NewCountingBody(io.NopCloser(bytes.NewReader(reqBytes)), p.cfg.MaxBodyBytes)
+		} else {
+			body = audit.NewCountingBody(req.Body, p.cfg.MaxBodyBytes)
+		}
+		out, err := http.NewRequestWithContext(context.Background(), req.Method, target, body)
+		if err != nil {
+			p.m.Requests.Add(1)
+			p.m.FailClosed.Add(1)
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+				Path: req.URL.RequestURI(), Verdict: "fail_closed", Err: err.Error()})
+			writeRaw(tconn, http.StatusBadGateway, "bad gateway")
+			return
+		}
+		copyHeaders(out.Header, req.Header)
+		out.Host = req.Host
+		// Substitution can change the body length: always advertise the real one.
+		if p.broker != nil {
+			out.ContentLength = int64(len(reqBytes))
+		} else {
+			out.ContentLength = req.ContentLength
+		}
+
+		resp, err := p.transport.RoundTrip(out)
+		if err != nil {
+			p.m.Requests.Add(1)
+			p.m.FailClosed.Add(1)
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+				Path: req.URL.RequestURI(), ReqBytes: body.N, ReqSHA256: body.Sum(),
+				Verdict: "fail_closed", Err: err.Error(), DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusBadGateway, "bad gateway")
+			return
+		}
+		resp.Body = audit.NewCountingBody(resp.Body, 0)
+		rbody := resp.Body.(*audit.CountingBody)
+		writeErr := resp.Write(tconn)
+		_ = resp.Body.Close()
+
+		p.m.Requests.Add(1)
+		p.m.Allowed.Add(1)
+		p.log.Log(audit.Entry{
+			Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+			Path: req.URL.RequestURI(), ReqBytes: body.N, RespBytes: rbody.N,
+			Status: resp.StatusCode, Verdict: "allow", Rule: rule.String(),
+			Binding: outcome.BindingID, Placeholder: outcome.Found,
+			ReqSHA256: body.Sum(), DurationMS: time.Since(reqStart).Milliseconds(),
+		})
+		if writeErr != nil {
+			return
+		}
+		if resp.Close {
+			return
+		}
+	}
+}
+
+func (p *Proxy) denyConnect(w http.ResponseWriter, r *http.Request, host string, port int,
+	agentName string, status int, verdict, reason string, start time.Time) {
+	p.m.Requests.Add(1)
+	p.m.Denied.Add(1)
+	p.log.Log(audit.Entry{
+		Agent: agentName, Host: host, Port: port, Verdict: verdict, Err: reason,
+		DurationMS: time.Since(start).Milliseconds(),
+	})
+	http.Error(w, reason, status)
+}
+
+var hopByHop = map[string]bool{
+	"connection":          true,
+	"proxy-connection":    true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vv := range src {
+		lk := strings.ToLower(k)
+		if hopByHop[lk] || lk == strings.ToLower(agentHeader) {
+			continue
+		}
+		for _, v := range vv {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func splitHostPort(hostport string, defPort int) (string, int) {
+	if hostport == "" {
+		return "", defPort
+	}
+	h, p, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return strings.TrimSuffix(hostport, "."), defPort
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil {
+		return strings.TrimSuffix(h, "."), defPort
+	}
+	return strings.TrimSuffix(h, "."), n
+}
+
+// readBody buffers at most max bytes; anything larger is a fail-closed error.
+func readBody(r io.ReadCloser, max int64) ([]byte, error) {
+	defer r.Close()
+	b, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, fmt.Errorf("read request body: %w", err)
+	}
+	if int64(len(b)) > max {
+		return nil, errBodyTooLarge
+	}
+	return b, nil
+}
+
+func writeRaw(w io.Writer, status int, reason string) {
+	body := reason + "\n"
+	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		status, http.StatusText(status), len(body), body)
+}
