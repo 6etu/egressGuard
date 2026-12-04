@@ -44,7 +44,9 @@ type Cache struct {
 }
 
 // New loads the CA from caFile when present, otherwise generates one and
-// persists it (0600) so restarts keep the same trust root.
+// persists it (private key 0600, public cert 0644) so restarts keep the same
+// trust root. The split lets a sandbox running as a different uid read the
+// public cert from a shared volume without ever seeing the key.
 func New(caFile string, maxEntries int, ttl time.Duration) (*Cache, error) {
 	if maxEntries <= 0 {
 		maxEntries = 256
@@ -110,6 +112,13 @@ func (c *Cache) load(path string) error {
 	if err != nil {
 		return err
 	}
+	// Deployments created before the cert/key split persisted the public cert
+	// as 0600, which the lower-privileged sandbox uid cannot read. Widen it
+	// best-effort: a read-only CA mount must not stop the proxy from booting,
+	// and the key is the only part that has to stay secret.
+	if fi, statErr := os.Stat(path); statErr == nil && fi.Mode().Perm()&0o044 == 0 {
+		_ = os.Chmod(path, 0o644)
+	}
 	c.caPEM = raw
 	der, _ := pem.Decode(raw)
 	if der == nil {
@@ -153,7 +162,9 @@ func (c *Cache) persist(caFile string) error {
 	if err := os.WriteFile(caKeyPath(caFile), keyPEM, 0o600); err != nil {
 		return err
 	}
-	return os.WriteFile(caFile, c.caPEM, 0o600)
+	// The certificate is public by definition (it is the trust root the
+	// sandbox installs); only the key is secret.
+	return os.WriteFile(caFile, c.caPEM, 0o644)
 }
 
 // CAPool returns the trust root to hand to the sandbox (ca-certificates).

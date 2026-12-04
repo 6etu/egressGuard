@@ -1,8 +1,20 @@
 # EgressGuard
 
 Self-hosted, deny-by-default egress proxy for AI agents and MCP servers.
-Phase 2: CONNECT + MITM, per-agent allowlist, hot reload (SIGHUP + file watch),
-admin API, JSON audit, fail-closed.
+CONNECT + MITM, per-agent allowlist, hot reload (SIGHUP + file watch),
+credential brokering, exfiltration heuristics, embedded dashboard, and
+fail-closed defaults.
+
+## Prerequisites
+
+- **Go 1.27+** to build from source.
+- **Docker Engine 28.0+** and **Docker Compose 2.33+** for the Phase 5 compose
+  demo. `gw_priority` (the field that pins the proxy's default route to the
+  `outbound` network) is only honoured by Engine 28 (API 1.48) and only
+  understood by Compose 2.33+. Older Compose versions do not support the field:
+  the stack either fails validation or loses its default route, so every
+  upstream connection fails closed.
+- Linux containers. A Docker Desktop release bundling Engine 28+ works too.
 
 ## Build & run
 

@@ -1,0 +1,4 @@
+# Shell entrypoints are executed inside Linux containers: never check them out
+# with CRLF, even on a Windows workstation (core.autocrlf=true).
+*.sh text eol=lf
+deploy/compose/egress-curl text eol=lf

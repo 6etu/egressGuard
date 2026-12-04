@@ -1,0 +1,10 @@
+# Local runtime state (vault, master key, CA key) must never enter a build
+# context. `COPY . .` in the Dockerfile would otherwise pick up data/.
+.git
+.github
+bin/
+dist/
+data/
+*.log
+*.exe
+*.test

@@ -1,0 +1,48 @@
+{
+  "listen_addr": "172.30.98.10:8080",
+  "admin_addr": "172.30.99.10:9090",
+  "ca_file": "/ca/ca.pem",
+  "allowed_connect_ports": [443],
+  "max_body_bytes": 8388608,
+  "upstream_timeout_seconds": 30,
+  "allow_private_networks": false,
+  "upstream_insecure_skip_verify": false,
+  "detect": {
+    "burst_window": "60s",
+    "burst_limit": 2,
+    "large_body_bytes": 1048576,
+    "upload_ratio_threshold": 10
+  },
+  "broker": {
+    "enabled": true,
+    "master_key_file": "/data/master.key",
+    "vault_file": "/data/vault.json",
+    "bindings": [
+      {
+        "id": "gh",
+        "agent": "demo-agent",
+        "host": "api.github.com",
+        "path": "/",
+        "methods": ["GET"],
+        "header": "Authorization",
+        "placeholder": "EGRESS_PHC_gh",
+        "secret_id": "gh_token"
+      }
+    ]
+  },
+  "policy": {
+    "agents": [
+      {
+        "name": "demo-agent",
+        "token": "egtok_demo_7f3c9a",
+        "rules": [
+          {
+            "domains": ["api.github.com", "example.com"],
+            "ports": [443],
+            "methods": ["GET", "POST"]
+          }
+        ]
+      }
+    ]
+  }
+}

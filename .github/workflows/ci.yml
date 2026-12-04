@@ -56,3 +56,226 @@ jobs:
           fi
           docker rm -f egressguard-hard >/dev/null
           exit $rc
+
+  # This job is the execution proof for docker-compose.yml: the compose stack
+  # is never assumed to work from static review. It builds the three images,
+  # seeds a fake vault secret over stdin, starts the stack, and asserts every
+  # verdict from both sides of the boundary (sandbox and host).
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: docker versions
+        run: |
+          docker version
+          docker compose version
+
+      - name: require Engine >= 28 and Compose >= 2.33
+        run: |
+          set -euo pipefail
+          engine="$(docker version --format '{{.Server.Version}}')"
+          compose="$(docker compose version --short | sed 's/^v//')"
+          # ge A B is true when A >= B. sort -V puts the lower version first.
+          ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
+          echo "engine=$engine compose=$compose"
+          ge "$engine" 28.0.0 || {
+            echo "::error::Docker Engine $engine < 28.0.0: gw_priority requires API 1.48"
+            exit 1
+          }
+          ge "$compose" 2.33.0 || {
+            echo "::error::Docker Compose $compose < 2.33.0: gw_priority is unsupported"
+            exit 1
+          }
+
+      - name: compose config
+        run: |
+          set -euo pipefail
+          docker compose config --quiet
+          docker compose config > /tmp/compose.rendered.yml
+          grep -Eq 'gw_priority:[[:space:]]*"?100"?' /tmp/compose.rendered.yml \
+            || { echo "::error::compose did not render gw_priority: 100"; exit 1; }
+
+      - name: build images
+        run: docker compose build
+
+      - name: seed vault (fake token on stdin)
+        run: |
+          set -euo pipefail
+          printf '%s' 'ghp_ci_fake_token_not_a_real_secret' \
+            | docker compose run --rm --no-deps -T proxy \
+                vault set -config /etc/egressguard/config.json -id gh_token
+
+      - name: up
+        run: docker compose up -d
+
+      - name: wait for admin gateway and sandbox
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            if curl --noproxy '*' -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
+              echo "admin gateway ready after ${i} attempt(s)"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "::error::admin gateway never became ready"
+              docker compose ps -a
+              docker compose logs --no-color
+              exit 1
+            fi
+            sleep 2
+          done
+          for i in $(seq 1 30); do
+            if docker compose exec -T sandbox sh -c true >/dev/null 2>&1; then
+              echo "sandbox ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::sandbox never became executable"
+          docker compose ps -a
+          docker compose logs --no-color
+          exit 1
+
+      - name: verify compose verdicts
+        run: |
+          set -euo pipefail
+
+          # 1) deny-by-default: pastebin.com has no rule -> CONNECT refused.
+          # curl exits non-zero on a failed CONNECT; the 403 is on stderr.
+          set +e
+          out="$(docker compose exec -T sandbox egress-curl -sS -o /dev/null \
+            -w '%{http_code}' https://pastebin.com/ 2>&1)"
+          rc=$?
+          set -e
+          echo "pastebin.com: rc=$rc output=$out"
+          [ "$rc" -ne 0 ] || { echo "::error::pastebin.com was not refused at CONNECT"; exit 1; }
+          grep -q '403' <<<"$out" || { echo "::error::pastebin.com CONNECT did not return 403"; exit 1; }
+
+          # 2) allowlisted destination -> 200. Use example.com, not
+          # api.github.com: anonymous GitHub API calls are rate-limited per
+          # source IP, and hosted runners share IPs, so a 403 there would be a
+          # CI flake unrelated to the proxy. api.github.com is exercised by
+          # test #4 instead, where an invalid Bearer is deterministically 401
+          # and the quota is counted per token, not per IP.
+          got="$(docker compose exec -T sandbox egress-curl -sS -o /dev/null \
+            -w '%{http_code}' https://example.com/)"
+          echo "example.com: $got"
+          if [ "$got" != 200 ]; then
+            echo "::error::example.com returned $got, want 200"
+            docker compose exec -T sandbox egress-curl -sS -D - -o /dev/null \
+              https://example.com/ | sed 's/^/::error::  /' || true
+            exit 1
+          fi
+
+          # 3) placeholder to an allowlisted but unbound host -> 403 deny_placeholder.
+          got="$(docker compose exec -T sandbox egress-curl -sS -o /dev/null \
+            -w '%{http_code}' -H 'Authorization: Bearer EGRESS_PHC_gh' \
+            https://example.com/)"
+          echo "placeholder -> example.com: $got"
+          [ "$got" = 403 ] || { echo "::error::placeholder to example.com returned $got, want 403"; exit 1; }
+
+          # 4) same placeholder to the bound host -> substituted, upstream 401.
+          got="$(docker compose exec -T sandbox egress-curl -sS -o /dev/null \
+            -w '%{http_code}' -H 'Authorization: Bearer EGRESS_PHC_gh' \
+            https://api.github.com/)"
+          echo "placeholder -> api.github.com: $got"
+          [ "$got" = 401 ] || { echo "::error::substituted request returned $got, want 401"; exit 1; }
+
+          # 5) CA private key is not readable by the sandbox uid.
+          set +e
+          out="$(docker compose exec -T sandbox sh -c 'cat /etc/egressguard/ca.pem.key' 2>&1)"
+          rc=$?
+          set -e
+          echo "sandbox ca.pem.key: rc=$rc output=$out"
+          [ "$rc" -ne 0 ] || { echo "::error::sandbox could read the CA private key"; exit 1; }
+          grep -qi 'permission denied' <<<"$out" || { echo "::error::ca.pem.key failed with something other than EACCES"; exit 1; }
+
+          # 6) admin network is unreachable from the sandbox.
+          set +e
+          docker compose exec -T sandbox sh -c \
+            'curl -sS --noproxy "*" --connect-timeout 2 --max-time 4 http://172.30.99.10:9090/healthz' >/dev/null 2>&1
+          rc=$?
+          set -e
+          echo "sandbox -> admin network: rc=$rc"
+          [ "$rc" -ne 0 ] || { echo "::error::sandbox reached the admin network"; exit 1; }
+
+          # 7) direct egress without the proxy is blocked. -k isolates the
+          # network layer: the sandbox CURL_CA_BUNDLE only trusts the MITM CA,
+          # so a TLS failure would otherwise make this test pass for the wrong
+          # reason.
+          set +e
+          docker compose exec -T sandbox sh -c \
+            'curl -sS -k --noproxy "*" --connect-timeout 3 --max-time 8 https://api.github.com/' >/dev/null 2>&1
+          rc=$?
+          set -e
+          echo "sandbox direct egress: rc=$rc"
+          [ "$rc" -ne 0 ] || { echo "::error::sandbox reached the internet without the proxy"; exit 1; }
+
+          # 8) admin guard: foreign Host -> 400, foreign Origin -> 403.
+          got="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+            -H 'Host: evil.example' http://127.0.0.1:9090/healthz)"
+          echo "admin Host: evil.example -> $got"
+          [ "$got" = 400 ] || { echo "::error::admin accepted a foreign Host"; exit 1; }
+
+          got="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+            -H 'Origin: https://evil.example' http://127.0.0.1:9090/healthz)"
+          echo "admin Origin: https://evil.example -> $got"
+          [ "$got" = 403 ] || { echo "::error::admin accepted a foreign Origin"; exit 1; }
+
+          # 9) CSV export carries the verdicts produced above. Poll briefly:
+          # the proxy logs after writing the response, so curl can return
+          # before the audit ring is updated.
+          for i in $(seq 1 20); do
+            curl --noproxy '*' -fsS http://127.0.0.1:9090/export.csv -o /tmp/egressguard.csv
+            if grep -q 'deny_no_rule' /tmp/egressguard.csv \
+              && grep -q 'deny_placeholder' /tmp/egressguard.csv \
+              && grep -q '401' /tmp/egressguard.csv; then
+              break
+            fi
+            sleep 1
+          done
+          python3 - <<'PY'
+          import csv
+          import sys
+
+          rows = list(csv.DictReader(open('/tmp/egressguard.csv', newline='')))
+          checks = {
+              'pastebin.com deny_no_rule': any(
+                  r['host'] == 'pastebin.com' and r['verdict'] == 'deny_no_rule'
+                  for r in rows),
+              'example.com allow 200': any(
+                  r['host'] == 'example.com' and r['verdict'] == 'allow'
+                  and r['status'] == '200' and r['placeholder'] == 'false'
+                  for r in rows),
+              'example.com deny_placeholder': any(
+                  r['host'] == 'example.com' and r['verdict'] == 'deny_placeholder'
+                  and r['placeholder'] == 'true' for r in rows),
+              'api.github.com substituted 401': any(
+                  r['host'] == 'api.github.com' and r['verdict'] == 'allow'
+                  and r['status'] == '401' and r['binding'] == 'gh'
+                  and r['placeholder'] == 'true' for r in rows),
+          }
+          for name, passed in checks.items():
+              print(('PASS' if passed else 'FAIL'), name)
+          if not all(checks.values()):
+              print('--- /tmp/egressguard.csv ---')
+              print(open('/tmp/egressguard.csv').read())
+              sys.exit(1)
+          PY
+
+      - name: compose diagnostics
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail=200
+          if [ -f /tmp/egressguard.csv ]; then
+            echo "--- /tmp/egressguard.csv ---"
+            cat /tmp/egressguard.csv
+          fi
+
+      - name: compose down
+        if: always()
+        run: docker compose down -v --remove-orphans || true

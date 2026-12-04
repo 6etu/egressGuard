@@ -1,0 +1,115 @@
+# Demo stack for EgressGuard (Phase 5).
+#
+# Threat model: the sandbox is untrusted. It shares only the `egress` network
+# (internal: true) with the proxy, so the proxy is its only route out. The
+# proxy is the only container attached to `outbound` (real internet) and to
+# `admin` (dashboard). The admin listener is bound to a static IP on the admin
+# network; a single-network socat gateway publishes it on 127.0.0.1:9090.
+#
+# Requires Docker Engine >= 28 (API 1.48) and Docker Compose >= 2.33 for
+# `gw_priority` (default gateway selection on a multi-network container).
+# Older Compose versions do not support the field: the stack either fails
+# validation or loses its default route. See README "Prerequisites".
+
+name: egressguard
+
+services:
+  # The enforcement point. read-only rootfs, no capabilities, nonroot.
+  proxy:
+    image: egressguard:dev
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["-config", "/etc/egressguard/config.json"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    pids_limit: 256
+    mem_limit: 256m
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - ./deploy/compose/config.json:/etc/egressguard/config.json:ro
+      - egress-data:/data       # vault + master key: never mounted elsewhere
+      - egress-ca:/ca           # CA cert (0644) + key (0600): sandbox mounts ro
+    networks:
+      egress:
+        ipv4_address: 172.30.98.10
+      outbound:
+        gw_priority: 100        # default route = real internet, not `egress`
+      admin:
+        ipv4_address: 172.30.99.10
+
+  # Publishes the admin listener on the host loopback. It is attached to the
+  # `admin` network only, so the sandbox cannot reach it; the proxy's admin
+  # listener itself is bound to 172.30.99.10 (never the egress interface).
+  admin-gw:
+    image: egressguard-admin-gw:dev
+    build:
+      context: deploy/compose
+      dockerfile: admin-gw.Dockerfile
+    command: ["TCP-LISTEN:9090,fork,reuseaddr", "TCP:172.30.99.10:9090"]
+    user: "65534:65534"
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 64m
+    networks: [admin]
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      proxy:
+        condition: service_started
+
+  # Demo agent: curl + the wrapper that injects the agent token. It is attached
+  # to `egress` only; it cannot resolve or reach the internet except through the
+  # proxy, and it cannot reach the admin network.
+  sandbox:
+    image: egressguard-sandbox:dev
+    build:
+      context: deploy/compose
+      dockerfile: sandbox.Dockerfile
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 128m
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      # Demo identity, not a credential: it only grants the policy above.
+      EGRESS_AGENT_TOKEN: "egtok_demo_7f3c9a"
+    volumes:
+      - egress-ca:/etc/egressguard:ro
+    networks: [egress]
+    depends_on:
+      proxy:
+        condition: service_started
+
+networks:
+  # No external connectivity: the sandbox cannot reach the internet or an
+  # upstream DNS resolver directly. `internal: true` also removes the NAT
+  # route, so even an IP-literal connect fails.
+  egress:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.98.0/24
+  # Dashboard plane. Only the proxy and the gateway are attached.
+  admin:
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+  # Real internet for the proxy only. A plain bridge.
+  outbound: {}
+
+volumes:
+  egress-data:
+  egress-ca:
