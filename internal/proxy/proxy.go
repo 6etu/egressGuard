@@ -218,7 +218,19 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		p.m.FailClosed.Add(1)
 		return
 	}
-	defer conn.Close()
+	// Close through the TLS layer once it exists: closing the raw TCP conn
+	// skips close_notify, and TLS clients report "unexpected eof" (curl 56)
+	// even when the HTTP response was complete. This is not cosmetic: an
+	// upstream "Connection: close" makes the proxy return right after the
+	// response, which is exactly when the truncation is visible.
+	var tconn *tls.Conn
+	defer func() {
+		if tconn != nil {
+			_ = tconn.Close()
+			return
+		}
+		_ = conn.Close()
+	}()
 
 	if _, err := brw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		p.m.FailClosed.Add(1)
@@ -236,7 +248,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			Err: "leaf certificate generation failed", DurationMS: time.Since(start).Milliseconds()})
 		return
 	}
-	tconn := tls.Server(&bufferedConn{Conn: conn, r: brw.Reader}, tlsCfg)
+	tconn = tls.Server(&bufferedConn{Conn: conn, r: brw.Reader}, tlsCfg)
 	// The sandbox side is untrusted: bound the handshake so a client that
 	// connects and then stalls cannot pin a goroutine for the process
 	// lifetime (a slowloris on the tunnel, not just on the listener).
@@ -257,6 +269,14 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		req, err := http.ReadRequest(br)
 		_ = tconn.SetReadDeadline(time.Time{})
 		if err != nil {
+			// A clean EOF is the client finishing with the tunnel: silent.
+			// Anything else is a malformed request and must leave a trace,
+			// otherwise a rejected tunnel looks like a healthy idle close.
+			if !errors.Is(err, io.EOF) {
+				p.m.FailClosed.Add(1)
+				p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
+					Err: "malformed request on tunnel: " + err.Error(), DurationMS: time.Since(start).Milliseconds()})
+			}
 			return
 		}
 		reqStart := time.Now()

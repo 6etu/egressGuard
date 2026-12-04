@@ -2,6 +2,7 @@ package proxy_test
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -261,6 +262,124 @@ func TestHTTP2UpstreamDoesNotHangClient(t *testing.T) {
 	}
 	if string(body) != "h2-body" {
 		t.Fatalf("body = %q, want %q", body, "h2-body")
+	}
+}
+
+// recordConn keeps a copy of everything the TLS client reads from the server,
+// so a test can inspect the records the TLS stack would otherwise consume.
+type recordConn struct {
+	net.Conn
+	buf bytes.Buffer
+}
+
+func (c *recordConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.buf.Write(p[:n])
+	}
+	return n, err
+}
+
+// hasAlertAfterData reports whether the server sent a TLS alert record after
+// the application data. Post-handshake alerts are encrypted in TLS 1.2, so the
+// payload cannot be decoded without the session keys: the record type is the
+// observable signal. A graceful close always emits exactly one alert
+// (close_notify); a bare TCP close emits none, which is the bug this catches.
+func hasAlertAfterData(stream []byte) bool {
+	sawData, sawAlert := false, false
+	for len(stream) >= 5 {
+		typ := stream[0]
+		n := int(stream[3])<<8 | int(stream[4])
+		if len(stream) < 5+n {
+			return false
+		}
+		switch typ {
+		case 23:
+			sawData = true
+		case 21:
+			if sawData {
+				sawAlert = true
+			}
+		}
+		stream = stream[5+n:]
+	}
+	return sawAlert
+}
+
+// TestUpstreamConnectionCloseSendsCloseNotify is the regression test for the
+// missing close_notify: when the upstream answers with Connection: close, the
+// proxy returns right after writing the response. Closing the raw TCP conn
+// instead of the TLS conn skips close_notify, and strict clients (curl with
+// OpenSSL, schannel) report "unexpected eof" even though the HTTP response was
+// complete. Go's own TLS client tolerates the truncation, so this test checks
+// the wire, not the client's error.
+func TestUpstreamConnectionCloseSendsCloseNotify(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		_, _ = w.Write([]byte("closed-body"))
+	}))
+	t.Cleanup(up.Close)
+
+	u, _ := url.Parse(up.URL)
+	rules := []policy.Rule{{Domains: []string{"127.0.0.1"}, Ports: []int{443, mustPort(u)}, Methods: []string{"GET"}}}
+	srv, pool := newProxy(t, rules, mustPort(u))
+
+	proxyAddr := strings.TrimPrefix(srv.URL, "http://")
+	raw, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+
+	fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-EgressGuard-Agent: %s\r\n\r\n",
+		u.Host, u.Host, testToken)
+	connectResp, err := http.ReadResponse(bufio.NewReader(raw), nil)
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
+	}
+
+	host, _, _ := net.SplitHostPort(u.Host)
+	rc := &recordConn{Conn: raw}
+	tconn := tls.Client(rc, &tls.Config{
+		RootCAs:    pool,
+		ServerName: host,
+		MaxVersion: tls.VersionTLS12,
+	})
+	if err := tconn.Handshake(); err != nil {
+		t.Fatalf("tls handshake: %v", err)
+	}
+	fmt.Fprintf(tconn, "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", u.Host)
+	resp, err := http.ReadResponse(bufio.NewReader(tconn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(body) != "closed-body" {
+		t.Fatalf("body = %q, want %q", body, "closed-body")
+	}
+	// Drain until EOF so the server's close_notify record is actually read.
+	_, _ = io.Copy(io.Discard, tconn)
+	_ = tconn.Close()
+
+	if !hasAlertAfterData(rc.buf.Bytes()) {
+		types := make([]string, 0, 8)
+		s := rc.buf.Bytes()
+		for len(s) >= 5 {
+			n := int(s[3])<<8 | int(s[4])
+			if len(s) < 5+n {
+				break
+			}
+			types = append(types, fmt.Sprintf("type=%d len=%d", s[0], n))
+			s = s[5+n:]
+		}
+		t.Fatalf("proxy closed the tunnel without a TLS alert: strict clients report unexpected eof (records: %v)", types)
 	}
 }
 
