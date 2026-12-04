@@ -50,5 +50,9 @@ jobs:
           echo "--- healthz ---"
           curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:9091/healthz
           rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "::error::state: $(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}}' egressguard-hard)"
+            docker logs egressguard-hard 2>&1 | tail -20 | sed 's/^/::error::/'
+          fi
           docker rm -f egressguard-hard >/dev/null
           exit $rc
