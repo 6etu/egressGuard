@@ -37,7 +37,7 @@ jobs:
       - name: hardened smoke
         run: |
           set +e
-          docker run --rm -d --name egressguard-hard --read-only --cap-drop ALL \
+          docker run -d --name egressguard-hard --read-only --cap-drop ALL \
             --tmpfs /data:rw,noexec,nosuid,size=64m,uid=65532,gid=65532,mode=0700 \
             -p 8081:8080 -p 9091:9090 \
             -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci \
@@ -46,7 +46,7 @@ jobs:
           echo "--- state ---"
           docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} err={{.State.Error}}' egressguard-hard
           echo "--- logs ---"
-          docker logs egressguard-hard
+          docker logs egressguard-hard 2>&1 | tail -20 | sed 's/^/::error::/'
           echo "--- healthz ---"
           curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:9091/healthz
           rc=$?
