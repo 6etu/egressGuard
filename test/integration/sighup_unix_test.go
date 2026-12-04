@@ -3,7 +3,7 @@
 // SIGHUP does not exist on Windows, so the signal-delivery path is exercised
 // on Linux (CI) and inside the container. The file-watch path is covered by
 // reload_test.go on every platform.
-package integration
+package proxy_test
 
 import (
 	"os"
