@@ -204,6 +204,66 @@ func TestUnknownAgentTokenIsDenied(t *testing.T) {
 	}
 }
 
+// TestHTTP2UpstreamDoesNotHangClient is the regression test for the CI hang:
+// the proxy negotiated HTTP/2 with the upstream, then wrote that response
+// verbatim to an HTTP/1.1 client. An h2 response carries no Content-Length
+// and its status line is "HTTP/2.0", so the client could never tell that the
+// body had ended and waited for a connection close that keep-alive never sent.
+func TestHTTP2UpstreamDoesNotHangClient(t *testing.T) {
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("h2-body"))
+		// Flush before returning so the server cannot add a Content-Length:
+		// this is the framing-less shape an h2 upstream presents.
+		w.(http.Flusher).Flush()
+	}))
+	up.EnableHTTP2 = true
+	up.StartTLS()
+	t.Cleanup(up.Close)
+
+	u, _ := url.Parse(up.URL)
+	rules := []policy.Rule{{Domains: []string{"127.0.0.1"}, Ports: []int{443, mustPort(u)}, Methods: []string{"GET"}}}
+	srv, pool := newProxy(t, rules, mustPort(u))
+
+	proxyAddr := strings.TrimPrefix(srv.URL, "http://")
+	conn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-EgressGuard-Agent: %s\r\n\r\n",
+		u.Host, u.Host, testToken)
+	connectResp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
+	}
+
+	host, _, _ := net.SplitHostPort(u.Host)
+	tconn := tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: host, NextProtos: []string{"http/1.1"}})
+	if err := tconn.Handshake(); err != nil {
+		t.Fatalf("tls handshake: %v", err)
+	}
+	fmt.Fprintf(tconn, "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", u.Host)
+	resp, err := http.ReadResponse(bufio.NewReader(tconn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.ProtoMajor != 1 {
+		t.Fatalf("client saw %s, want HTTP/1.1: the proxy leaked the upstream protocol", resp.Proto)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v (response left unframed; the client would hang)", err)
+	}
+	if string(body) != "h2-body" {
+		t.Fatalf("body = %q, want %q", body, "h2-body")
+	}
+}
+
 func mustPort(u *url.URL) int {
 	p := u.Port()
 	if p == "" {

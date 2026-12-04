@@ -140,6 +140,7 @@ jobs:
           exit 1
 
       - name: verify compose verdicts
+        timeout-minutes: 5
         run: |
           set -euo pipefail
 
@@ -267,10 +268,15 @@ jobs:
           PY
 
       - name: compose diagnostics
-        if: failure()
+        if: failure() || cancelled()
         run: |
           docker compose ps -a
           docker compose logs --no-color --tail=200
+          echo "--- proxy logs ---"
+          docker compose logs --no-color --tail=200 proxy
+          echo "--- proxy networks ---"
+          docker network inspect egressguard_outbound 2>/dev/null || true
+          docker network inspect egressguard_egress 2>/dev/null || true
           if [ -f /tmp/egressguard.csv ]; then
             echo "--- /tmp/egressguard.csv ---"
             cat /tmp/egressguard.csv

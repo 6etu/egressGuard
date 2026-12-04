@@ -30,6 +30,22 @@ import (
 // request is forwarded upstream so the token never leaves the proxy.
 const agentHeader = "X-EgressGuard-Agent"
 
+// tunnelIdleTimeout bounds the wait for the next request on an established
+// CONNECT tunnel. Without it a client that completes the handshake and then
+// sends nothing pins a goroutine for the lifetime of the process.
+const tunnelIdleTimeout = 120 * time.Second
+
+// bufferedConn reads through the bufio.Reader returned by Hijack, so bytes
+// that were already buffered before the handoff are not lost. A client may
+// pipeline its TLS ClientHello behind the CONNECT request; reading the raw
+// socket instead would wait forever for bytes sitting in the buffer.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
 type Proxy struct {
 	cfg       *config.Config
 	pol       atomic.Pointer[policy.Set]
@@ -65,8 +81,15 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 	p.log.SetDetection(cfg.Detect)
 	p.log.OnAlert = func(a audit.Alert) { p.m.Alerts.Add(1) }
 	p.transport = &http.Transport{
-		DialContext:           p.dialContext,
-		ForceAttemptHTTP2:     true,
+		DialContext: p.dialContext,
+		// The proxy always speaks HTTP/1.1 to the sandbox. An HTTP/2
+		// upstream response cannot be re-framed by Response.Write for an
+		// HTTP/1.1 client: it carries no Content-Length and its status line
+		// is "HTTP/2.0", so the client waits for a connection close that
+		// keep-alive never sends. Keep upstream on HTTP/1.1 and normalise
+		// the response before writing it (see handleConnect).
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.UpstreamInsecureSkipVerify},
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   8,
@@ -213,17 +236,26 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			Err: "leaf certificate generation failed", DurationMS: time.Since(start).Milliseconds()})
 		return
 	}
-	tconn := tls.Server(conn, tlsCfg)
+	tconn := tls.Server(&bufferedConn{Conn: conn, r: brw.Reader}, tlsCfg)
+	// The sandbox side is untrusted: bound the handshake so a client that
+	// connects and then stalls cannot pin a goroutine for the process
+	// lifetime (a slowloris on the tunnel, not just on the listener).
+	_ = conn.SetDeadline(time.Now().Add(p.cfg.Timeout()))
 	if err := tconn.HandshakeContext(context.Background()); err != nil {
 		p.m.FailClosed.Add(1)
 		p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
 			Err: "TLS handshake with sandbox failed", DurationMS: time.Since(start).Milliseconds()})
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 
 	br := bufio.NewReader(tconn)
 	for {
+		// Bound the wait for the next request. ReadRequest only reads the
+		// head; the body gets its own deadline below.
+		_ = tconn.SetReadDeadline(time.Now().Add(tunnelIdleTimeout))
 		req, err := http.ReadRequest(br)
+		_ = tconn.SetReadDeadline(time.Time{})
 		if err != nil {
 			return
 		}
@@ -265,7 +297,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			rawQuery = req.URL.RawQuery
 		)
 		if p.broker != nil {
+			_ = tconn.SetReadDeadline(time.Now().Add(p.cfg.Timeout()))
 			reqBytes, err = readBody(req.Body, p.cfg.MaxBodyBytes)
+			_ = tconn.SetReadDeadline(time.Time{})
 			if err != nil {
 				p.m.Requests.Add(1)
 				p.m.FailClosed.Add(1)
@@ -306,8 +340,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		} else {
 			body = audit.NewCountingBody(req.Body, p.cfg.MaxBodyBytes)
 		}
-		out, err := http.NewRequestWithContext(context.Background(), req.Method, target, body)
+		// Bound the whole upstream exchange. ResponseHeaderTimeout only
+		// covers the wait for headers; a body that stalls mid-stream would
+		// otherwise hold the tunnel open forever.
+		ctx, cancel := context.WithTimeout(context.Background(), p.cfg.Timeout())
+		out, err := http.NewRequestWithContext(ctx, req.Method, target, body)
 		if err != nil {
+			cancel()
 			p.m.Requests.Add(1)
 			p.m.FailClosed.Add(1)
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
@@ -326,6 +365,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 		resp, err := p.transport.RoundTrip(out)
 		if err != nil {
+			cancel()
 			p.m.Requests.Add(1)
 			p.m.FailClosed.Add(1)
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
@@ -336,8 +376,17 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.Body = audit.NewCountingBody(resp.Body, 0)
 		rbody := resp.Body.(*audit.CountingBody)
+		// The sandbox side is always HTTP/1.1. Never leak the upstream
+		// protocol version: an "HTTP/2.0" status line with no framing makes
+		// an HTTP/1.1 client wait for a close that keep-alive never sends.
+		resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
+		// The sandbox can be as slow as it wants reading the response; bound
+		// the write so a client that stops reading cannot pin the goroutine.
+		_ = tconn.SetWriteDeadline(time.Now().Add(p.cfg.Timeout()))
 		writeErr := resp.Write(tconn)
+		_ = tconn.SetWriteDeadline(time.Time{})
 		_ = resp.Body.Close()
+		cancel()
 
 		p.m.Requests.Add(1)
 		p.m.Allowed.Add(1)
