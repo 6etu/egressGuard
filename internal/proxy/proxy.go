@@ -62,6 +62,8 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 		m:     &Metrics{},
 	}
 	p.pol.Store(&cfg.Policy)
+	p.log.SetDetection(cfg.Detect)
+	p.log.OnAlert = func(a audit.Alert) { p.m.Alerts.Add(1) }
 	p.transport = &http.Transport{
 		DialContext:           p.dialContext,
 		ForceAttemptHTTP2:     true,
@@ -89,6 +91,12 @@ func (p *Proxy) Metrics() *Metrics { return p.m }
 // CAPool returns the internal trust root to install in the sandbox
 // (ca-certificates), so the sandbox trusts only the MITM CA.
 func (p *Proxy) CAPool() *x509.CertPool { return p.certs.CAPool() }
+
+// Recent returns the in-memory request ring for the dashboard.
+func (p *Proxy) Recent() []audit.Entry { return p.log.Recent() }
+
+// Alerts returns the in-memory alert ring for the dashboard.
+func (p *Proxy) Alerts() []audit.Alert { return p.log.Alerts() }
 
 // Agents returns the active agent names and rules (tokens excluded).
 func (p *Proxy) Agents() []policy.Agent {

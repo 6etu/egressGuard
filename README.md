@@ -107,6 +107,32 @@ CVE-2024-28224 class). The admin handler therefore:
   are unaffected);
 - requires `Authorization: Bearer <admin_token>` when `admin_token` is set.
 
+## Dashboard & exfiltration heuristics (Phase 4)
+
+The dashboard is embedded in the binary (`embed.FS`, no node_modules) and served
+by the admin listener, so it inherits the Host/Origin/token guard:
+
+- `GET /` &mdash; timeline, filters by agent/verdict, alert panel, 3 s refresh;
+- `GET /requests.json` &mdash; last 500 requests + last 200 alerts;
+- `GET /export.csv`, `GET /export.json` &mdash; filtered export
+  (`?agent=&verdict=`).
+
+Heuristics (`detect` block, thresholds overridable):
+
+| kind | trigger |
+|---|---|
+| `burst` | more than `burst_limit` requests per agent within `burst_window` |
+| `large_upload` | request body above `large_body_bytes` |
+| `upload_ratio` | `req_bytes / resp_bytes` above `upload_ratio_threshold` |
+| `suspicious_destination` | host is a paste/collaborator-style domain (pastebin, webhook.site, ngrok, oastify, &hellip;) |
+
+```json
+"detect": { "burst_window": "10s", "burst_limit": 20, "large_body_bytes": 1048576, "upload_ratio_threshold": 10 }
+```
+
+Alerts are audit events: they are written as JSON lines, counted in
+`egressguard_alerts_total`, and shown in the dashboard.
+
 ## Tests
 
 ```powershell
@@ -143,7 +169,7 @@ no longer be used as an exfiltration channel. Connecting the sandbox only to
 `internal: true` networks already prevents forwarding to external resolvers;
 the allowlisting resolver is defence in depth, not the boundary.
 
-## Phase 3 limitations (deliberate)
+## Limitations (deliberate)
 
 - Rotation is a `Provider` callback: only `FileProvider` exists so far; the
   OIDC/STS-style short-lived provider is Phase 3.1.
@@ -153,7 +179,9 @@ the allowlisting resolver is defence in depth, not the boundary.
   up to `max_body_bytes` (8 MiB default) and rejected beyond that.
 - Admin API auth is optional (`admin_token`); bind to loopback or a separate
   admin network.
-- No dashboard, no exfiltration heuristics (Phase 4).
+- Dashboard history is in memory only (500 requests / 200 alerts); no
+  persistence, no clustering.
+- Heuristics are threshold-based, not ML: tune `detect` per environment.
 - Clear-text HTTP is refused, not inspected.
 - Redirects are not followed by the proxy: each hop is a new proxied request.
 - The sandbox token is spoofable by code inside the sandbox; the real boundary

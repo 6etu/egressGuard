@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egressguard/egressguard/internal/audit"
 	"github.com/egressguard/egressguard/internal/broker"
 	"github.com/egressguard/egressguard/internal/policy"
 )
@@ -29,6 +30,7 @@ type Config struct {
 	AllowPrivateNetworks       bool           `json:"allow_private_networks"`
 	UpstreamInsecureSkipVerify bool           `json:"upstream_insecure_skip_verify"`
 	Broker                     BrokerConfig   `json:"broker"`
+	Detect                     audit.DetectConfig `json:"detect"`
 	Policy                     policy.Set     `json:"policy"`
 }
 

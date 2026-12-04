@@ -14,6 +14,7 @@ type Metrics struct {
 	FailClosed  atomic.Int64
 	PolicyReqs  atomic.Int64
 	PolicyStale atomic.Int64
+	Alerts      atomic.Int64
 }
 
 // Render produces the Prometheus text exposition format.
@@ -36,7 +37,10 @@ egressguard_policy_reloads_total %d
 # HELP egressguard_policy_stale Reload attempted with an invalid document.
 # TYPE egressguard_policy_stale counter
 egressguard_policy_stale %d
+# HELP egressguard_alerts_total Heuristic alerts raised.
+# TYPE egressguard_alerts_total counter
+egressguard_alerts_total %d
 `,
 		m.Requests.Load(), m.Allowed.Load(), m.Denied.Load(),
-		m.FailClosed.Load(), m.PolicyReqs.Load(), m.PolicyStale.Load())
+		m.FailClosed.Load(), m.PolicyReqs.Load(), m.PolicyStale.Load(), m.Alerts.Load())
 }

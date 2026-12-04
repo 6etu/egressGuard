@@ -100,6 +100,9 @@ func Handler(p *proxy.Proxy, reload func() error, opt Options) http.Handler {
 		writeJSON(w, map[string]string{"status": "applied"})
 	})
 
+	// Dashboard and exports share the same guard (Host/Origin/token).
+	mux.Handle("/", dashboardHandler(p))
+
 	return guard(opt, mux)
 }
 

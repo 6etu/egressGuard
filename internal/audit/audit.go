@@ -1,8 +1,9 @@
-// Package audit writes one structured JSON line per proxied request.
+// Package audit writes one structured JSON line per proxied request, keeps a
+// bounded in-memory ring for the dashboard, and runs the exfiltration
+// heuristics.
 //
 // Bodies are never stored: only a SHA-256 of the first maxBody bytes. Secrets
-// and placeholders must never reach this package (redaction happens upstream by
-// never putting them in the Entry).
+// and placeholders must never reach this package.
 package audit
 
 import (
@@ -16,42 +17,107 @@ import (
 )
 
 type Entry struct {
-	TS         string `json:"ts"`
-	Agent      string `json:"agent,omitempty"`
-	Method     string `json:"method,omitempty"`
-	Host       string `json:"host,omitempty"`
-	Port       int    `json:"port,omitempty"`
-	Path       string `json:"path,omitempty"`
-	ReqBytes   int64  `json:"req_bytes,omitempty"`
-	RespBytes  int64  `json:"resp_bytes,omitempty"`
-	Status     int    `json:"status,omitempty"`
-	Verdict    string `json:"verdict"`
-	Rule       string `json:"rule,omitempty"`
-	Binding    string `json:"binding,omitempty"`
-	Placeholder bool  `json:"placeholder,omitempty"`
-	ReqSHA256  string `json:"req_sha256,omitempty"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
-	Err        string `json:"err,omitempty"`
+	TS          string `json:"ts"`
+	Agent       string `json:"agent,omitempty"`
+	Method      string `json:"method,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Port        int    `json:"port,omitempty"`
+	Path        string `json:"path,omitempty"`
+	ReqBytes    int64  `json:"req_bytes,omitempty"`
+	RespBytes   int64  `json:"resp_bytes,omitempty"`
+	Status      int    `json:"status,omitempty"`
+	Verdict     string `json:"verdict"`
+	Rule        string `json:"rule,omitempty"`
+	Binding     string `json:"binding,omitempty"`
+	Placeholder bool   `json:"placeholder,omitempty"`
+	ReqSHA256   string `json:"req_sha256,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
+	Err         string `json:"err,omitempty"`
 }
+
+const (
+	defaultRingEntries = 500
+	defaultRingAlerts  = 200
+)
 
 type Logger struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu      sync.Mutex
+	w       io.Writer
+	ring    []Entry
+	ringMax int
+	alerts  []Alert
+	alertMax int
+	detect  DetectConfig
+	burst   map[string][]time.Time
+	OnAlert func(Alert)
 }
 
-func New(w io.Writer) *Logger { return &Logger{w: w} }
+// New builds a logger with the default detection thresholds.
+func New(w io.Writer) *Logger {
+	return &Logger{
+		w:        w,
+		ringMax:  defaultRingEntries,
+		alertMax: defaultRingAlerts,
+		detect:   DefaultDetectConfig(),
+		burst:    map[string][]time.Time{},
+	}
+}
 
+// SetDetection replaces the heuristic thresholds (called on config reload).
+func (l *Logger) SetDetection(c DetectConfig) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.detect = c.withDefaults()
+	l.burst = map[string][]time.Time{}
+}
+
+// Log writes the entry, updates the ring and evaluates the heuristics.
 func (l *Logger) Log(e Entry) {
 	if e.TS == "" {
 		e.TS = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	b, err := json.Marshal(e)
-	if err != nil {
-		return
-	}
+	now := time.Now()
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, _ = l.w.Write(append(b, '\n'))
+
+	if b, err := json.Marshal(e); err == nil {
+		_, _ = l.w.Write(append(b, '\n'))
+	}
+	l.ring = append(l.ring, e)
+	if len(l.ring) > l.ringMax {
+		l.ring = l.ring[len(l.ring)-l.ringMax:]
+	}
+	for _, a := range l.detectAlerts(e, now) {
+		l.alerts = append(l.alerts, a)
+		if len(l.alerts) > l.alertMax {
+			l.alerts = l.alerts[len(l.alerts)-l.alertMax:]
+		}
+		if b, err := json.Marshal(a); err == nil {
+			_, _ = l.w.Write(append(b, '\n'))
+		}
+		if l.OnAlert != nil {
+			l.OnAlert(a)
+		}
+	}
+}
+
+// Recent returns a copy of the request ring, newest last.
+func (l *Logger) Recent() []Entry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]Entry, len(l.ring))
+	copy(out, l.ring)
+	return out
+}
+
+// Alerts returns a copy of the alert ring, newest last.
+func (l *Logger) Alerts() []Alert {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]Alert, len(l.alerts))
+	copy(out, l.alerts)
+	return out
 }
 
 // CountingBody hashes and counts what the upstream actually read, bounded by
