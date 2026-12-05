@@ -31,6 +31,7 @@ type Config struct {
 	AllowPrivateNetworks       bool               `json:"allow_private_networks"`
 	UpstreamInsecureSkipVerify bool               `json:"upstream_insecure_skip_verify"`
 	MTLS                       MTLSConfig         `json:"mtls"`
+	Audit                      AuditConfig        `json:"audit"`
 	Broker                     BrokerConfig       `json:"broker"`
 	Detect                     audit.DetectConfig `json:"detect"`
 	Policy                     policy.Set         `json:"policy"`
@@ -47,6 +48,17 @@ type MTLSConfig struct {
 	Required              bool   `json:"required"`
 	InsecureAllowDisabled bool   `json:"insecure_allow_disabled"`
 	ClientDir             string `json:"client_dir"`
+}
+
+// AuditConfig controls the optional append-only JSONL audit log. When
+// PersistFile is empty, persistence is disabled (in-memory only, the default).
+// Persisted lines go through the same masking as the in-memory audit: the query
+// is hashed, never a secret or a placeholder.
+type AuditConfig struct {
+	PersistFile     string `json:"persist_file"`
+	PersistMaxBytes int64  `json:"persist_max_bytes"`
+	PersistMaxFiles int    `json:"persist_max_files"`
+	PersistAllow    bool   `json:"persist_allow"`
 }
 
 // BrokerConfig holds the credential brokering settings. Secrets live in the

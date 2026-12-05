@@ -8,7 +8,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/egressguard ./cmd/egressguard
 # .keep makes Docker populate the named volumes with this directory's ownership
 # (65532) instead of leaving the volume root owned by root.
-RUN mkdir -p /out/data /out/ca /out/certs/demo-agent /out/certs/other-agent \
+RUN mkdir -p /out/data /out/ca /out/certs/demo-agent /out/certs/other-agent /out/audit \
  && touch /out/data/.keep /out/ca/.keep
 
 FROM gcr.io/distroless/static-debian12:nonroot
@@ -22,5 +22,7 @@ COPY --from=build --chown=65532:65532 --chmod=0755 /out/ca /ca
 # Pre-creating them with proxy ownership lets the nonroot proxy populate each
 # named volume; the agent's sandbox mounts its own volume read-only.
 COPY --from=build --chown=65532:65532 /out/certs /certs
+# Proxy-only volume for the persistent JSONL audit log; never mounted in a sandbox.
+COPY --from=build --chown=65532:65532 /out/audit /audit
 EXPOSE 8080 9090
 ENTRYPOINT ["/egressguard"]

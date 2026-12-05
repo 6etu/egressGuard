@@ -36,6 +36,7 @@ services:
       - egress-ca:/ca           # CA cert (0644) + key (0600): proxy-only, never in a sandbox
       - certs-demo-agent:/certs/demo-agent     # per-agent client certs (rw, proxy only)
       - certs-other-agent:/certs/other-agent   # per-agent client certs (rw, proxy only)
+      - egress-audit:/audit      # persistent JSONL audit: proxy-only, never in a sandbox
     networks:
       egress:
         ipv4_address: 172.30.98.10
@@ -156,3 +157,4 @@ volumes:
   egress-ca:
   certs-demo-agent:
   certs-other-agent:
+  egress-audit:

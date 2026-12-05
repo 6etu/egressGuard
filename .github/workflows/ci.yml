@@ -309,6 +309,24 @@ jobs:
           #    breaking the isolation this step asserts.
           echo "cross-agent cert mismatch: covered by go test (isolation prevents e2e)"
 
+      - name: verify persistent audit
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Restart the proxy: the in-memory ring is lost, but the JSONL file
+          # must still hold the earlier deny verdicts (read from a throwaway
+          # container because the distroless proxy has no shell).
+          docker compose restart proxy
+          for i in $(seq 1 30); do
+            if curl --noproxy '*' -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker run --rm -v egressguard_egress-audit:/audit:ro alpine:3.20 \
+            cat /audit/audit.jsonl | grep -q 'deny_no_rule'
+          echo "persistent audit retains deny_no_rule across restart"
+
       - name: compose diagnostics
         if: failure() || cancelled()
         run: |

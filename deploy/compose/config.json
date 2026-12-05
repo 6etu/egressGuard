@@ -12,6 +12,12 @@
     "required": true,
     "client_dir": "/certs"
   },
+  "audit": {
+    "persist_file": "/audit/audit.jsonl",
+    "persist_max_bytes": 1048576,
+    "persist_max_files": 3,
+    "persist_allow": false
+  },
   "detect": {
     "burst_window": "60s",
     "burst_limit": 2,

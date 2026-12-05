@@ -93,6 +93,13 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 	p.pol.Store(&cfg.Policy)
 	p.log.SetDetection(cfg.Detect)
 	p.log.OnAlert = func(a audit.Alert) { p.m.Alerts.Add(1) }
+	// Optional append-only JSONL audit log. A failure to open it fails closed at
+	// boot rather than silently running without the persisted record.
+	if cfg.Audit.PersistFile != "" {
+		if err := p.log.EnablePersistence(cfg.Audit.PersistFile, cfg.Audit.PersistMaxBytes, cfg.Audit.PersistMaxFiles, cfg.Audit.PersistAllow); err != nil {
+			return nil, fmt.Errorf("audit persist: %w", err)
+		}
+	}
 	// Mutual TLS: mint and publish a client certificate for every agent so the
 	// sandbox can present it on CONNECT. Fail-closed at boot: if a client cert
 	// cannot be minted or written, the proxy refuses to start rather than
