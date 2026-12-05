@@ -100,6 +100,36 @@ func (v *Vault) Rekey(oldKey, newKey []byte) error {
 	return nil
 }
 
+// Backup copies path to path+".bak" (0600), overwriting any previous backup.
+// A missing source is not an error (nothing to back up yet).
+func Backup(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return os.WriteFile(path+".bak", raw, 0o600)
+}
+
+// Restore replaces path with its backup (path+".bak"). No-op if no backup exists.
+func Restore(path string) error {
+	bak := path + ".bak"
+	raw, err := os.ReadFile(bak)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return err
+	}
+	_ = os.Remove(bak)
+	return nil
+}
+
 // IDs returns the stored secret ids (never the values).
 func (v *Vault) IDs() []string {
 	out := make([]string, 0, len(v.Secrets))
