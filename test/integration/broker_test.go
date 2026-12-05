@@ -255,7 +255,7 @@ func TestBrokerQueryStringNotLogged(t *testing.T) {
 }
 
 func TestBrokerDeniesPlaceholderInBodyOnUnboundPath(t *testing.T) {
-	up := echoUpstream(t)
+	up := okUpstream(t, &lockedBuffer{})
 	u, _ := url.Parse(up.URL)
 	auditBuf := &lockedBuffer{}
 	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
