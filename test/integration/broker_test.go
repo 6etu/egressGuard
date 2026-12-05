@@ -73,6 +73,19 @@ func echoUpstream(t *testing.T) *httptest.Server {
 	return srv
 }
 
+// okUpstream returns a fixed non-secret body and records the Authorization it
+// received, so a test can prove substitution without the response echoing the
+// secret (which the proxy now blocks fail-closed).
+func okUpstream(t *testing.T, gotAuth *lockedBuffer) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = gotAuth.Write([]byte(r.Header.Get("Authorization")))
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 func brokerProxy(t *testing.T, upPort int, auditBuf *lockedBuffer) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
 	dir := t.TempDir()
@@ -169,7 +182,8 @@ func connectBody(t *testing.T, srv *httptest.Server, pool *x509.CertPool, target
 }
 
 func TestBrokerSubstitutesOnBoundDestination(t *testing.T) {
-	up := echoUpstream(t)
+	gotAuth := &lockedBuffer{}
+	up := okUpstream(t, gotAuth)
 	u, _ := url.Parse(up.URL)
 	auditBuf := &lockedBuffer{}
 	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
@@ -179,8 +193,11 @@ func TestBrokerSubstitutesOnBoundDestination(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body %q)", status, body)
 	}
-	if !strings.Contains(body, "auth=Bearer "+realSecret) {
-		t.Fatalf("upstream saw %q, want the real secret", body)
+	if !strings.Contains(gotAuth.String(), "Bearer "+realSecret) {
+		t.Fatalf("upstream saw auth %q, want the real secret", gotAuth.String())
+	}
+	if strings.Contains(body, realSecret) {
+		t.Fatalf("response echoed the secret: %q", body)
 	}
 	log := waitAudit(t, auditBuf)
 	if strings.Contains(log, realSecret) {
@@ -213,7 +230,7 @@ func TestBrokerDeniesPlaceholderOnUnboundDestination(t *testing.T) {
 }
 
 func TestBrokerQueryStringNotLogged(t *testing.T) {
-	up := echoUpstream(t)
+	up := okUpstream(t, &lockedBuffer{})
 	u, _ := url.Parse(up.URL)
 	auditBuf := &lockedBuffer{}
 	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
@@ -252,5 +269,29 @@ func TestBrokerDeniesPlaceholderInBodyOnUnboundPath(t *testing.T) {
 	}
 	if strings.Contains(waitAudit(t, auditBuf), realSecret) {
 		t.Fatal("audit log leaked the secret")
+	}
+}
+
+func TestBrokerEchoedSecretFailsClosed(t *testing.T) {
+	// Upstream echoes the Authorization header (the substituted secret).
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "echo: %s", r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	auditBuf := &lockedBuffer{}
+	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
+
+	status, _ := connectBody(t, srv, pool, u.Host, "GET", "/allowed",
+		map[string]string{"Authorization": "Bearer " + placeholder}, "")
+	if status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (echo fail-closed)", status)
+	}
+	log := waitAudit(t, auditBuf)
+	if !strings.Contains(log, "echo_detected") {
+		t.Fatalf("audit missing echo_detected: %s", log)
+	}
+	if strings.Contains(log, realSecret) || strings.Contains(log, placeholder) {
+		t.Fatalf("audit leaked credential material: %s", log)
 	}
 }
