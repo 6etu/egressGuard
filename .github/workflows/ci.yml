@@ -119,7 +119,7 @@ jobs:
         run: |
           set -euo pipefail
           for i in $(seq 1 60); do
-            if curl --noproxy '*' -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
+            if curl --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
               echo "admin gateway ready after ${i} attempt(s)"
               break
             fi
@@ -224,12 +224,12 @@ jobs:
 
           # 8) admin guard: foreign Host -> 400, foreign Origin -> 403.
           got="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
-            -H 'Host: evil.example' http://127.0.0.1:9090/healthz)"
+            -H "Authorization: Bearer egtok_admin_demo" -H 'Host: evil.example' http://127.0.0.1:9090/healthz)"
           echo "admin Host: evil.example -> $got"
           [ "$got" = 400 ] || { echo "::error::admin accepted a foreign Host"; exit 1; }
 
           got="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
-            -H 'Origin: https://evil.example' http://127.0.0.1:9090/healthz)"
+            -H "Authorization: Bearer egtok_admin_demo" -H 'Origin: https://evil.example' http://127.0.0.1:9090/healthz)"
           echo "admin Origin: https://evil.example -> $got"
           [ "$got" = 403 ] || { echo "::error::admin accepted a foreign Origin"; exit 1; }
 
@@ -322,7 +322,7 @@ jobs:
           # container because the distroless proxy has no shell).
           docker compose restart proxy
           for i in $(seq 1 30); do
-            if curl --noproxy '*' -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
+            if curl --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
               break
             fi
             sleep 1
