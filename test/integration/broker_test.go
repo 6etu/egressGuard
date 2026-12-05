@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,40 @@ const (
 	realSecret  = "s3cr3t-real-token"
 )
 
+// lockedBuffer is a bytes.Buffer safe for concurrent Write (the proxy logs from
+// its own goroutine after writing the response) and String (the test goroutine).
+// The proxy writes the audit line after the response, so tests must wait for the
+// entry rather than read a plain buffer immediately (which raced and read empty).
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// waitAudit waits (bounded) until the proxy has written at least one audit line.
+func waitAudit(t *testing.T, buf *lockedBuffer) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s := buf.String()
+		if strings.Contains(s, `"verdict"`) || time.Now().After(deadline) {
+			return s
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // echoUpstream reports the Authorization header and body it received.
 func echoUpstream(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -38,7 +73,7 @@ func echoUpstream(t *testing.T) *httptest.Server {
 	return srv
 }
 
-func brokerProxy(t *testing.T, upPort int, auditBuf *bytes.Buffer) (*httptest.Server, *x509.CertPool) {
+func brokerProxy(t *testing.T, upPort int, auditBuf *lockedBuffer) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
@@ -136,7 +171,7 @@ func connectBody(t *testing.T, srv *httptest.Server, pool *x509.CertPool, target
 func TestBrokerSubstitutesOnBoundDestination(t *testing.T) {
 	up := echoUpstream(t)
 	u, _ := url.Parse(up.URL)
-	auditBuf := &bytes.Buffer{}
+	auditBuf := &lockedBuffer{}
 	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
 
 	status, body := connectBody(t, srv, pool, u.Host, "GET", "/allowed",
@@ -147,7 +182,7 @@ func TestBrokerSubstitutesOnBoundDestination(t *testing.T) {
 	if !strings.Contains(body, "auth=Bearer "+realSecret) {
 		t.Fatalf("upstream saw %q, want the real secret", body)
 	}
-	log := auditBuf.String()
+	log := waitAudit(t, auditBuf)
 	if strings.Contains(log, realSecret) {
 		t.Fatal("audit log leaked the secret")
 	}
@@ -159,7 +194,7 @@ func TestBrokerSubstitutesOnBoundDestination(t *testing.T) {
 func TestBrokerDeniesPlaceholderOnUnboundDestination(t *testing.T) {
 	up := echoUpstream(t)
 	u, _ := url.Parse(up.URL)
-	auditBuf := &bytes.Buffer{}
+	auditBuf := &lockedBuffer{}
 	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
 
 	// Path is allowlisted by policy but not bound to the placeholder.
@@ -168,7 +203,7 @@ func TestBrokerDeniesPlaceholderOnUnboundDestination(t *testing.T) {
 	if status != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 (body %q)", status, body)
 	}
-	log := auditBuf.String()
+	log := waitAudit(t, auditBuf)
 	if !strings.Contains(log, `"verdict":"deny_placeholder"`) {
 		t.Fatalf("audit missing deny_placeholder: %s", log)
 	}
@@ -180,7 +215,7 @@ func TestBrokerDeniesPlaceholderOnUnboundDestination(t *testing.T) {
 func TestBrokerQueryStringNotLogged(t *testing.T) {
 	up := echoUpstream(t)
 	u, _ := url.Parse(up.URL)
-	auditBuf := &bytes.Buffer{}
+	auditBuf := &lockedBuffer{}
 	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
 
 	const urlSecret = "url-secret-must-not-appear"
@@ -190,7 +225,7 @@ func TestBrokerQueryStringNotLogged(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body %q)", status, body)
 	}
-	log := auditBuf.String()
+	log := waitAudit(t, auditBuf)
 	if strings.Contains(log, urlSecret) {
 		t.Fatalf("audit log leaked the query-string secret: %s", log)
 	}
@@ -205,7 +240,7 @@ func TestBrokerQueryStringNotLogged(t *testing.T) {
 func TestBrokerDeniesPlaceholderInBodyOnUnboundPath(t *testing.T) {
 	up := echoUpstream(t)
 	u, _ := url.Parse(up.URL)
-	auditBuf := &bytes.Buffer{}
+	auditBuf := &lockedBuffer{}
 	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
 
 	status, _ := connectBody(t, srv, pool, u.Host, "POST", "/allowed",
@@ -215,7 +250,7 @@ func TestBrokerDeniesPlaceholderInBodyOnUnboundPath(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, want 200", status)
 	}
-	if strings.Contains(auditBuf.String(), realSecret) {
+	if strings.Contains(waitAudit(t, auditBuf), realSecret) {
 		t.Fatal("audit log leaked the secret")
 	}
 }
