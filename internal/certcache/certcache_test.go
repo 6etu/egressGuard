@@ -1,6 +1,9 @@
 package certcache
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"os"
@@ -142,44 +145,38 @@ func TestSafeName(t *testing.T) {
 	}
 }
 
-func TestClientCertRenewReusesKey(t *testing.T) {
-	dir := t.TempDir()
-	c, err := New(filepath.Join(dir, "ca.pem"), 0, time.Hour)
+func TestClientCertRotation(t *testing.T) {
+	c, err := New("", 0, time.Hour)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	certPath1, keyPath1, err := c.PersistClientCert(dir, "agent-r")
+	cert1, err := c.ClientCertFor("agent-r")
 	if err != nil {
-		t.Fatalf("persist: %v", err)
+		t.Fatalf("ClientCertFor: %v", err)
 	}
-	cert1, err := os.ReadFile(certPath1)
-	if err != nil {
-		t.Fatalf("read cert: %v", err)
-	}
-	key1, err := os.ReadFile(keyPath1)
-	if err != nil {
-		t.Fatalf("read key: %v", err)
+	key1 := cert1.PrivateKey.(*ecdsa.PrivateKey)
+	if !c.AcceptClientKey("agent-r", &key1.PublicKey) {
+		t.Fatal("current key not accepted")
 	}
 
-	// Force a renewal, exactly what the background renewer does at ttl/2.
-	certPath2, keyPath2, err := c.publishClientCert(dir, "agent-r", true)
+	// Force a rotation, exactly what the background renewer does at ttl/2.
+	cert2, err := c.clientCert("agent-r", true)
 	if err != nil {
-		t.Fatalf("renew: %v", err)
+		t.Fatalf("rotate: %v", err)
 	}
-	cert2, err := os.ReadFile(certPath2)
-	if err != nil {
-		t.Fatalf("read renewed cert: %v", err)
+	key2 := cert2.PrivateKey.(*ecdsa.PrivateKey)
+	if key1.D.Cmp(key2.D) == 0 {
+		t.Fatal("rotation did not change the key pair")
 	}
-	key2, err := os.ReadFile(keyPath2)
-	if err != nil {
-		t.Fatalf("read renewed key: %v", err)
+	if !c.AcceptClientKey("agent-r", &key2.PublicKey) {
+		t.Fatal("new key not accepted")
 	}
-
-	if string(cert1) == string(cert2) {
-		t.Fatal("renewal did not issue a new certificate")
+	if !c.AcceptClientKey("agent-r", &key1.PublicKey) {
+		t.Fatal("previous key not accepted during the grace window")
 	}
-	if string(key1) != string(key2) {
-		t.Fatal("renewal changed the key pair; the on-disk cert/key would disagree during the swap")
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if c.AcceptClientKey("agent-r", &other.PublicKey) {
+		t.Fatal("an unknown key was accepted")
 	}
 }
 

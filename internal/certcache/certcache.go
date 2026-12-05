@@ -33,6 +33,16 @@ type leaf struct {
 	exp  time.Time
 }
 
+// clientKeyGrace is how long the previous client key stays accepted after a
+// rotation, so in-flight and just-started connections are not cut. A stolen key
+// is therefore usable for at most this window after the next rotation.
+const clientKeyGrace = 5 * time.Minute
+
+type prevClientKey struct {
+	pub *ecdsa.PublicKey
+	exp time.Time
+}
+
 // Cache is a concurrency-safe CA + leaf certificate cache.
 type Cache struct {
 	mu     sync.Mutex
@@ -44,8 +54,11 @@ type Cache struct {
 	// They are signed by the same internal CA the sandbox trusts, so the proxy
 	// can verify them without any third-party root.
 	clients map[string]*leaf
-	max     int
-	ttl     time.Duration
+	// clientPrev holds the previous public key per agent during the rotation
+	// grace window, so a client that still has the old key can finish.
+	clientPrev map[string]prevClientKey
+	max        int
+	ttl        time.Duration
 }
 
 // New loads the CA from caFile when present, otherwise generates one and
@@ -59,7 +72,7 @@ func New(caFile string, maxEntries int, ttl time.Duration) (*Cache, error) {
 	if ttl <= 0 {
 		ttl = leafAhead
 	}
-	c := &Cache{leaves: map[string]*leaf{}, clients: map[string]*leaf{}, max: maxEntries, ttl: ttl}
+	c := &Cache{leaves: map[string]*leaf{}, clients: map[string]*leaf{}, clientPrev: map[string]prevClientKey{}, max: maxEntries, ttl: ttl}
 	if caFile != "" {
 		if err := c.load(caFile); err == nil {
 			return c, nil
@@ -218,9 +231,9 @@ func (c *Cache) ClientCertFor(agent string) (*tls.Certificate, error) {
 
 // clientCert mints a client certificate for agent. When force is false a cached
 // certificate still valid for at least a minute is reused. When force is true
-// (renewal) a fresh certificate is issued reusing the existing key pair, so the
-// published key file never changes and the cert and key on disk can never
-// disagree (which would break the sandbox for the duration of a renewal).
+// (renewal) the key pair is rotated: the current key becomes the previous key
+// for the grace window and a brand new key pair is issued, so a key read once
+// stops authenticating shortly after the next rotation.
 func (c *Cache) clientCert(agent string, force bool) (*tls.Certificate, error) {
 	if agent == "" {
 		return nil, errors.New("certcache: empty agent name")
@@ -234,10 +247,14 @@ func (c *Cache) clientCert(agent string, force bool) (*tls.Certificate, error) {
 		if !force && l.exp.After(now.Add(time.Minute)) {
 			return l.cert, nil
 		}
-		// Renewal (or near expiry): reuse the key pair, issue a new certificate.
-		key, ok := l.cert.PrivateKey.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, errors.New("certcache: cached client key is not ECDSA")
+		// Rotation: keep the current key as previous for the grace window,
+		// then issue a brand new key pair.
+		if key, ok := l.cert.PrivateKey.(*ecdsa.PrivateKey); ok {
+			c.clientPrev[agent] = prevClientKey{pub: &key.PublicKey, exp: now.Add(clientKeyGrace)}
+		}
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, err
 		}
 		der, tmpl, err := c.signClientCert(agent, &key.PublicKey, now)
 		if err != nil {
@@ -286,6 +303,27 @@ func (c *Cache) signClientCert(agent string, pub *ecdsa.PublicKey, now time.Time
 // ClientTTL is the lifetime of a minted client certificate. The proxy renews at
 // half this interval.
 func (c *Cache) ClientTTL() time.Duration { return c.ttl }
+
+// AcceptClientKey reports whether pub is the current client key for agent, or
+// the previous one within the rotation grace window. The proxy calls it after
+// the chain and CN checks, so a rotated-out key stops authenticating quickly.
+func (c *Cache) AcceptClientKey(agent string, pub *ecdsa.PublicKey) bool {
+	if pub == nil || agent == "" {
+		return false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if l, ok := c.clients[agent]; ok {
+		if key, ok := l.cert.PrivateKey.(*ecdsa.PrivateKey); ok && pub.Equal(&key.PublicKey) {
+			return true
+		}
+	}
+	if p, ok := c.clientPrev[agent]; ok && now.Before(p.exp) && p.pub.Equal(pub) {
+		return true
+	}
+	return false
+}
 
 // PersistClientCert mints (or reuses) the client certificate for agent and
 // publishes it under dir/<agent>/cert.pem (0644) and dir/<agent>/key.pem

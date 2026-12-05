@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -249,6 +250,32 @@ func runVault(cfgPath string, args []string) {
 			log.Fatalf("vault set: %v", err)
 		}
 		fmt.Printf("stored %s\n", *id)
+	case "rekey":
+		// New master key on stdin (base64 of 32 bytes), never in argv.
+		newKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(readSecretStdin()))
+		if err != nil || len(newKey) != 32 {
+			log.Fatal("vault rekey: new master key must be base64 of 32 bytes on stdin")
+		}
+		oldKey, err := broker.LoadOrCreateKey(cfg.Broker.MasterKeyFile)
+		if err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		vault, err := broker.LoadVault(cfg.Broker.VaultFile)
+		if err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		if err := vault.Rekey(oldKey, newKey); err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		// All-or-nothing at the vault level (Rekey is in-memory); write the new
+		// key then the vault, both atomically. Restart the proxy afterwards.
+		if err := broker.WriteKey(cfg.Broker.MasterKeyFile, newKey); err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		if err := vault.Save(cfg.Broker.VaultFile); err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		fmt.Println("rekeyed")
 	default:
 		log.Fatalf("vault: unknown command %q", args[0])
 	}

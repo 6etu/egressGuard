@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -341,8 +342,16 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("mtls: client presented no certificate")
 			}
-			if got := cs.PeerCertificates[0].Subject.CommonName; got != want {
+			leaf := cs.PeerCertificates[0]
+			if got := leaf.Subject.CommonName; got != want {
 				return fmt.Errorf("mtls: client certificate CN %q does not match agent %q", got, want)
+			}
+			// The chain and CN prove the agent; the key check proves the
+			// certificate is still current (a rotated-out key stops working
+			// after the grace window, even though the CA would still trust it).
+			pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+			if !ok || !p.certs.AcceptClientKey(want, pub) {
+				return fmt.Errorf("mtls: client key for agent %q is not current (rotated or unknown)", want)
 			}
 			return nil
 		}
