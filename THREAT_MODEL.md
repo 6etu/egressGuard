@@ -1,4 +1,4 @@
-# Threat Model — EgressGuard v0.1
+# Threat Model — EgressGuard v0.4
 
 ## Who is the attacker
 Code running inside the sandbox: an AI agent, an MCP server, or untrusted
@@ -6,7 +6,7 @@ code the agent executes. The attacker controls the process, its environment,
 and the bytes it sends. It does **not** control the proxy, the policy
 document, the vault, or the host network.
 
-## What EgressGuard promises
+## What EgressGuard promises (current)
 - **Deny-by-default**: nothing leaves the proxy before an explicit `allow`
   verdict (CONNECT + MITM, per-agent policy on domains, ports, methods).
 - **No credential leak by substitution**: the sandbox only holds
@@ -15,62 +15,73 @@ document, the vault, or the host network.
   no substitution.
 - **Anti-SSRF**: literal IPs refused; private/loopback/link-local/CGNAT/
   mapped-IPv6 ranges filtered; redirects not followed; each hop re-checked.
-- **Audit without secrets**: the audit/CSV logs the path (never the query
-  string, only its SHA-256) and a body hash; never a secret or placeholder.
+- **Audit without secrets**: the audit/CSV/persisted log records the path
+  (never the query string, only its SHA-256) and a body hash; never a secret
+  or a placeholder.
 - **Fail-closed**: any technical failure (cert, handshake, body, provider,
-  upstream) blocks the request.
+  upstream, audit write) blocks the request.
+- **Mutual TLS per sandbox**: the token alone is no longer sufficient. With
+  `mtls.required` the proxy verifies a per-agent client certificate during the
+  TLS handshake and binds its CN to the token's agent. mTLS is **optional by
+  default** (backward compatible) and **imposed outside loopback** (see
+  Startup refusals).
 
-## What EgressGuard does NOT promise (v0.1)
-- **Not audited** by a third party. Not for production.
-- **No response-body DLP / redaction**: an upstream that echoes the secret
-  back in its response breaks the write-only model.
-- **Spoofable sandbox token (v0.2)**: `X-EgressGuard-Agent` can be forged by
-  code inside the sandbox. The real boundary is the network (`internal: true`),
-  not the token. **Implemented in v0.3 by mutual TLS (proven in CI: compose +
-  integration tests)** (see below): the token alone is no longer sufficient.
-- **No QUIC / HTTP/2 upstream**: HTTP/1.1 forced; `close_notify` always sent.
-- **In-memory audit**: 500 requests / 200 alerts, lost on restart.
-- **Single-node**, Compose >= 2.33.
+## Startup refusals (fail-closed at boot)
+- `admin_token` empty **and** `admin_addr` non-loopback → refuse to start,
+  unless `insecure_allow_open_admin: true`.
+- `mtls.required=false` **and** `listen_addr` non-loopback → refuse to start,
+  unless `mtls.insecure_allow_disabled: true`.
+- `upstream_insecure_skip_verify` on a non-loopback bind → refuse to start
+  (unchanged).
+Each refusal names the exact config key to set. The escape hatches exist for
+tests and are never used by the demo stack.
 
-## Mutual TLS per sandbox (v0.3, proven in CI: compose + integration tests) and certificate rotation
+## Mutual TLS per sandbox and certificate rotation
 When `mtls.required` is true the proxy mints a short-lived client certificate
 per agent at boot, signed by the internal EgressGuard CA (CN = agent name
-verbatim, clientAuth EKU), and publishes it under a per-agent sub-directory of
-the CA volume (`<dir>/<agent>/cert.pem` 0644, `<dir>/<agent>/key.pem` 0640). At
-CONNECT the proxy still resolves the agent from the token for the initial
-fail-closed routing decision, then during the TLS handshake it **requires** a
-client certificate that chains to the internal CA and whose CN equals that
-agent (`VerifyConnection`). A stolen token is therefore useless without the
-private key, which never leaves the sandbox volume. The key is 0640 and the
-sandbox is granted the proxy's group (`group_add: 65532`) so it can read its
-own key while the CA private key (0600) stays unreadable — asserted by the
-compose CI job.
+verbatim, clientAuth EKU), and publishes it under a per-agent directory
+(`<client_dir>/<agent>/cert.pem` 0644, `<client_dir>/<agent>/key.pem` 0640,
+plus a combined `<client_dir>/<agent>/client.pem` 0640 for tools that take a
+single file). At CONNECT the proxy still resolves the agent from the token for
+the initial fail-closed routing decision, then during the TLS handshake it
+**requires** a client certificate that chains to the internal CA and whose CN
+equals that agent (`VerifyConnection`). A stolen token is therefore useless
+without the private key.
 
 **Renewal.** A background renewer runs every half certificate lifetime: it
 re-issues each agent's certificate (reusing the existing key pair, so the
 published key never changes and the cert/key on disk cannot disagree) and
-rewrites the files atomically (temp file + rename, certificate first). A reload
-also republishes every agent's certificate, so adding agents never needs a
-restart and a sandbox that stays up for days never sees an expired file.
+rewrites the files atomically (temp file + rename, certificate first, explicit
+chmod). A reload also republishes every agent's certificate.
 
-**Isolation caveat.** The per-agent sub-directory keeps keys organised and lets
-a deployment mount a single sub-directory per sandbox, but the demo mounts the
-whole shared `egress-ca` volume into every sandbox, so with several agents a
-sandbox could still read another agent's key. Production must use one volume
-(or one network namespace) per agent. A single-agent demo does not surface this.
-
-**Client tooling.** `curl --cert/--key` (the `egress-curl` wrapper) presents the
-certificate, but most tools (git, pip, npm, language SDKs) do **not** present a
-client certificate by default. With `mtls.required=true` they fail until
-explicitly configured with the agent's cert/key; this is expected and is the
-price of the boundary.
+**Isolation.** Each agent's key lives in its own directory; the Compose demo
+mounts one named volume per agent into that agent's sandbox only (see the
+`mtls.client_dir` option and the per-agent volumes in `docker-compose.yml`).
+The residual limit is stated honestly: sandboxes still share the same Docker
+host and the same group, so isolation is a deployment property, not a
+cryptographic one.
 
 **Rotation.** Client certificates are short-lived (default 24h) and renewed
 automatically. To rotate the whole trust root, regenerate `ca_file` (delete
-`ca.pem` + `ca.pem.key`) and restart the proxy: the sandbox re-reads the new
-`ca.pem` on its next start. Because the same CA signs both the MITM server
-leaves and the client certificates, rotating it invalidates both at once — do it
-during a maintenance window.
+`ca.pem` + `ca.pem.key`) and restart the proxy. The same CA signs both the
+MITM server leaves and the client certificates, so rotating it invalidates
+both at once — do it during a maintenance window.
+
+## What EgressGuard does NOT promise
+- **Not audited** by a third party. Not for production.
+- **No response-body DLP / redaction**: an upstream that echoes the secret
+  back in its response breaks the write-only model.
+- **The sandbox can use its own key**: mTLS proves which agent a connection
+  claims to be, but a process inside the sandbox can still present that
+  agent's key and make any request the policy allows.
+- **No QUIC / HTTP/2 upstream**: HTTP/1.1 forced; `close_notify` always sent.
+- **Single-node**, Compose >= 2.33.
+
+## History of corrected limits
+- **v0.2**: the query string is no longer logged (`query_sha256`).
+- **v0.3**: mTLS per sandbox — the token alone is no longer sufficient.
+- **v0.4**: per-agent key isolation (named volumes), startup refusals outside
+  loopback, persistent audit (deny/fail_closed at minimum).
 
 ## Deployment assumptions (the boundary is the network)
 - The sandbox is attached **only** to the `egress` network (`internal: true`),
