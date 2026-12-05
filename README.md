@@ -32,10 +32,10 @@ AI agents (LLMs, MCP servers, untrusted code) run code they do not fully control
 - Anti-SSRF: literal IPs refused, resolution + filtering of private/loopback/link-local/CGNAT/mapped-IPv6 ranges, redirects not followed, each hop re-evaluated by policy. (COVERED BY `go test`)
 - Credential brokering: secret substituted at egress for one exact binding (agent + host + path + method), never in cleartext in argv, sandbox env or logs. (COVERED BY `go test`)
 - Cleartext HTTP refused, upstream forced to HTTP/1.1, `close_notify` always sent. (COVERED BY `go test`)
+- mTLS per sandbox (off by default, enabled in the compose demo): a per-agent client certificate is verified at CONNECT, so a stolen token alone is useless. (PROVEN BY CI — compose + integration tests)
 
 ### What the proxy does not guarantee (yet)
 - No response-body DLP.
-- No mTLS per sandbox (the token is spoofable from the inside).
 - No response redaction.
 - No audit persistence (in-memory: 500 requests / 200 alerts).
 - No OIDC/STS rotation (master key in a single file).
@@ -263,13 +263,13 @@ Proof level: foreign Host → 400 and foreign Origin → 403 PROVEN BY CI (compo
 | `docker` | Image build; image run (healthz, CA override, `-ca-file`); hardened smoke (read-only, cap-drop ALL, tmpfs /data). |
 | `compose` | Real stack execution: 403 pastebin (deny_no_rule), 200 example.com (the 200 targets example.com because api.github.com is rate-limited on shared runner IPs), 403 placeholder to unbound host, 401 placeholder to bound host (fake secret), CA key unreadable from the sandbox (EACCES), admin unreachable from the sandbox, direct egress without the proxy blocked, Host evil → 400, Origin evil → 403, CSV export consistent with verdicts. |
 
-Reproduction: follow the Quickstart (build → seed → up, then the scenarios); `go test ./... -v` for the Go suite. Levels: PROVEN BY CI (compose job) for verdict/guard assertions; COVERED BY go test for reload, SSRF, normalization, h2, close_notify, vault; NOT EXECUTED for Helm chart, OIDC/STS rotation, response redaction, mTLS per sandbox, allowlisted DNS resolver, audit persistence.
+Reproduction: follow the Quickstart (build → seed → up, then the scenarios); `go test ./... -v` for the Go suite. Levels: PROVEN BY CI (compose job) for verdict/guard assertions and mTLS per sandbox (compose + integration tests); COVERED BY go test for reload, SSRF, normalization, h2, close_notify, vault; NOT EXECUTED for Helm chart, OIDC/STS rotation, response redaction, allowlisted DNS resolver, audit persistence.
 
 ## Deliberate limitations
 
 - No QUIC / HTTP/2 upstream (upstream forced to HTTP/1.1, `close_notify` always sent). UDP/443 (QUIC) is blocked at the network layer: the sandbox is on an `internal: true` network with no default route, so a client that tries HTTP/3 never leaves.
 - No response-body DLP.
-- Sandbox token spoofable by code inside; mTLS per sandbox on the backlog.
+- mTLS per sandbox is available (off by default, enabled in the compose demo); when it is off, the sandbox token is spoofable by code inside.
 - No response redaction (only the request body is buffered if the broker is active).
 - In-memory audit (500 requests / 200 alerts).
 - HTTP/1.1 only; single-node; Compose >= 2.33.
@@ -287,6 +287,6 @@ Reproduction: follow the Quickstart (build → seed → up, then the scenarios);
 
 ## Backlog / roadmap, Security, License
 
-Backlog (NOT EXECUTED): Helm chart, OIDC/STS rotation, response redaction, mTLS per sandbox, allowlisted DNS resolver, audit persistence, dashboard pagination, HTTP/2 upstream, WebSocket, allow-cleartext.
+Backlog (NOT EXECUTED): Helm chart, OIDC/STS rotation, response redaction, allowlisted DNS resolver, audit persistence, dashboard pagination, HTTP/2 upstream, WebSocket, allow-cleartext.
 
 License: MIT (see `LICENSE`).

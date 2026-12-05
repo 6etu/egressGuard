@@ -26,13 +26,13 @@ document, the vault, or the host network.
   back in its response breaks the write-only model.
 - **Spoofable sandbox token (v0.2)**: `X-EgressGuard-Agent` can be forged by
   code inside the sandbox. The real boundary is the network (`internal: true`),
-  not the token. **Implemented in v0.3 by mutual TLS (pending CI proof)** (see
-  below): the token alone is no longer sufficient.
+  not the token. **Implemented in v0.3 by mutual TLS (proven in CI: compose +
+  integration tests)** (see below): the token alone is no longer sufficient.
 - **No QUIC / HTTP/2 upstream**: HTTP/1.1 forced; `close_notify` always sent.
 - **In-memory audit**: 500 requests / 200 alerts, lost on restart.
 - **Single-node**, Compose >= 2.33.
 
-## Mutual TLS per sandbox (v0.3, pending CI proof) and certificate rotation
+## Mutual TLS per sandbox (v0.3, proven in CI: compose + integration tests) and certificate rotation
 When `mtls.required` is true the proxy mints a short-lived client certificate
 per agent at boot, signed by the internal EgressGuard CA (CN = agent name
 verbatim, clientAuth EKU), and publishes it under a per-agent sub-directory of

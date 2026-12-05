@@ -32,10 +32,10 @@ Les agents IA (LLM, MCP, code non fiable) exécutent du code qu'ils ne contrôle
 - Anti-SSRF : refus des IP littérales, résolution + filtrage des plages privées/loopback/link-local/CGNAT/IPv6 mapped, redirections non suivies, chaque hop repasse par la policy. (COUVERT PAR `go test`)
 - Credential brokering : secret substitué à la sortie pour une liaison exacte (agent + hôte + chemin + méthode), jamais en clair dans argv, env du sandbox ou les logs. (COUVERT PAR `go test`)
 - HTTP clair refusé, upstream forcé en HTTP/1.1, `close_notify` toujours envoyé. (COUVERT PAR `go test`)
+- mTLS par sandbox (désactivé par défaut, activé dans la démo compose) : un certificat client par agent est vérifié au CONNECT, donc un token volé seul est inutile. (PROUVÉ PAR LA CI — compose + tests d'intégration)
 
 ### Ce que le proxy ne garantit pas (à ce stade)
 - Pas de DLP du corps de réponse.
-- Pas de mTLS par sandbox (le token est spoofable depuis l'intérieur).
 - Pas de redaction de réponse.
 - Pas de persistance d'audit (mémoire : 500 requêtes / 200 alertes).
 - Pas de rotation OIDC/STS (clé maître dans un fichier seulement).
@@ -263,13 +263,13 @@ Niveau de preuve : Host étranger → 400 et Origin étranger → 403 PROUVÉS P
 | `docker` | Build des images ; run image (healthz, CA override, `-ca-file`) ; hardened smoke (read-only, cap-drop ALL, tmpfs /data). |
 | `compose` | Exécution réelle de la stack : 403 pastebin (deny_no_rule), 200 example.com (le 200 vise example.com car api.github.com est rate-limité sur les IP partagées des runners), 403 placeholder vers hôte non lié, 401 placeholder vers hôte lié (secret factice), clé CA illisible depuis le sandbox (EACCES), admin injoignable depuis le sandbox, sortie directe sans proxy bloquée, Host evil → 400, Origin evil → 403, export CSV cohérent avec les verdicts. |
 
-Reproduction : suivre le Quickstart (build → seed → up, puis les scénarios) ; `go test ./... -v` pour la suite Go. Niveaux : PROUVÉ PAR LA CI (job compose) pour les assertions de verdicts/gardes ; COUVERT PAR go test pour reload, SSRF, normalisation, h2, close_notify, vault ; NON EXÉCUTÉ pour Helm chart, rotation OIDC/STS, redaction de sortie, mTLS par sandbox, resolver DNS allowlisté, persistance audit.
+Reproduction : suivre le Quickstart (build → seed → up, puis les scénarios) ; `go test ./... -v` pour la suite Go. Niveaux : PROUVÉ PAR LA CI (job compose) pour les assertions de verdicts/gardes et le mTLS par sandbox (compose + tests d'intégration) ; COUVERT PAR go test pour reload, SSRF, normalisation, h2, close_notify, vault ; NON EXÉCUTÉ pour Helm chart, rotation OIDC/STS, redaction de sortie, resolver DNS allowlisté, persistance audit.
 
 ## Limites assumées
 
 - Pas de QUIC / HTTP/2 upstream (upstream forcé en HTTP/1.1, `close_notify` toujours envoyé). UDP/443 (QUIC) est bloqué au niveau réseau : le sandbox est sur un réseau `internal: true` sans route par défaut, donc un client qui tente HTTP/3 ne sort jamais.
 - Pas de DLP du corps de réponse.
-- Token sandbox spoofable par code à l'intérieur ; mTLS par sandbox en backlog.
+- mTLS par sandbox disponible (désactivé par défaut, activé dans la démo compose) ; mTLS désactivé, le token sandbox est spoofable par code à l'intérieur.
 - Pas de redaction de réponse (seul le corps de requête est bufferisé si le broker est actif).
 - Audit en mémoire (500 requêtes / 200 alertes).
 - HTTP/1.1 only ; single-node ; Compose >= 2.33.
@@ -287,6 +287,6 @@ Reproduction : suivre le Quickstart (build → seed → up, puis les scénarios)
 
 ## Backlog / roadmap, Sécurité, Licence
 
-Backlog (NON EXÉCUTÉ) : Helm chart, rotation OIDC/STS, redaction de sortie, mTLS par sandbox, resolver DNS allowlisté, persistance audit, pagination dashboard, HTTP/2 upstream, WebSocket, allow-cleartext.
+Backlog (NON EXÉCUTÉ) : Helm chart, rotation OIDC/STS, redaction de sortie, resolver DNS allowlisté, persistance audit, pagination dashboard, HTTP/2 upstream, WebSocket, allow-cleartext.
 
 Licence : MIT (voir `LICENSE`).
