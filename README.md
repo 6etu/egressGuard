@@ -5,198 +5,280 @@ CONNECT + MITM, per-agent allowlist, hot reload (SIGHUP + file watch),
 credential brokering, exfiltration heuristics, embedded dashboard, and
 fail-closed defaults.
 
+![CI](https://github.com/6etu/egressGuard/actions/workflows/ci.yml/badge.svg)
+
 ## Prerequisites
 
-- **Go 1.27+** to build from source.
-- **Docker Engine 28.0+** and **Docker Compose 2.33+** for the Phase 5 compose
-  demo. `gw_priority` (the field that pins the proxy's default route to the
-  `outbound` network) is only honoured by Engine 28 (API 1.48) and only
-  understood by Compose 2.33+. Older Compose versions do not support the field:
-  the stack either fails validation or loses its default route, so every
-  upstream connection fails closed.
-- Linux containers. A Docker Desktop release bundling Engine 28+ works too.
+- **Go 1.27** — build from source (`go.mod`).
+- **Docker Engine ≥ 28** (API 1.48) and **Docker Compose ≥ 2.33** — compose demo stack. `gw_priority` (default gateway selection on a multi-network container) is only honoured from Engine 28 and only understood by Compose 2.33+. Below that, the stack fails validation or loses its default route: every outbound connection is blocked (fail-closed). The versions tested in CI are in the compose job logs. (Not measured locally.)
 
-## Build & run
+## Why
 
+### Problem
+AI agents (LLMs, MCP servers, untrusted code) run code they do not fully control. A compromised or misbehaving agent can exfiltrate data to pastebins/webhooks, call internal services (SSRF), or send secrets to unauthorized destinations. A deny-by-default egress proxy placed between the sandbox and the outside enforces an explicit policy before any traffic.
+
+### What the proxy guarantees
+- Deny-by-default: any destination without a rule is blocked at CONNECT with 403. (PROVEN BY CI — `pastebin.com` → `deny_no_rule`)
+- No substitution off-binding: a placeholder sent to an allowed but unbound host is rejected without substitution. (PROVEN BY CI — `EGRESS_PHC_gh` → `example.com` → 403 `deny_placeholder`)
+- Admin isolation: the sandbox cannot reach the admin listener. (PROVEN BY CI)
+- Anti-SSRF: literal IPs refused, resolution + filtering of private/loopback/link-local/CGNAT/mapped-IPv6 ranges, redirects not followed, each hop re-evaluated by policy. (COVERED BY `go test`)
+- Credential brokering: secret substituted at egress for one exact binding (agent + host + path + method), never in cleartext in argv, sandbox env or logs. (COVERED BY `go test`)
+- Cleartext HTTP refused, upstream forced to HTTP/1.1, `close_notify` always sent. (COVERED BY `go test`)
+
+### What the proxy does not guarantee (yet)
+- No response-body DLP.
+- No mTLS per sandbox (the token is spoofable from the inside).
+- No response redaction.
+- No audit persistence (in-memory: 500 requests / 200 alerts).
+- No OIDC/STS rotation (master key in a single file).
+- Single-node, no Helm chart.
+- The audit/CSV `path` field contains the request `RequestURI()` (path + query string): a secret passed as a URL parameter by the agent would appear in the logs and CSV.
+
+Proof level section 2: each bullet is labelled above; the rest is code review — not executed.
+
+## Architecture
+
+### Network (one line per flow)
+```
+sandbox ── egress ── proxy ── outbound ── Internet
+proxy ── admin ── admin-gw ── 127.0.0.1:9090
+```
+
+### Compose networks
+- `egress` (`internal: true`, 172.30.98.0/24): sandbox + proxy only. The sandbox cannot reach the internet or an external DNS resolver directly; the proxy is its only way out.
+- `outbound` (bridge, internet): proxy only. Default route (`gw_priority: 100`).
+- `admin` (172.30.99.0/24): proxy + admin-gw only. The sandbox is not attached.
+
+### Flow direction
+- Sandbox → proxy (`egress`, 8080): requests with `X-EgressGuard-Agent`.
+- Proxy → upstream (`outbound`, 443): traffic allowed after policy verdict, HTTP/1.1 forced.
+- Admin-gw → proxy admin (`admin`, 9090): published on `127.0.0.1:9090` on the host.
+- Sandbox → admin: blocked (no network attachment, no route).
+
+### Where secrets live
+- Compose stack: named volumes.
+  - `egress-data` (`/data`): `master.key` (mode `0600`) and `vault.json` (encrypted secrets).
+  - `egress-ca` (`/ca`): `ca.pem` (mode `0644`, mounted read-only for the sandbox) and `ca.pem.key` (mode `0600`, unreadable from the sandbox — EACCES).
+- Local build: same files under `data/` on the host.
+- `data/` is never committed; excluded from the build context by `.dockerignore`.
+
+Proof level: sandbox→admin blocked, no direct egress without the proxy, unreadable `ca.pem.key` from the sandbox = PROVEN BY CI (compose job). Hardening (`read_only`, `cap_drop: [ALL]`, `no-new-privileges`, nonroot) = code review — not executed locally.
+
+## Quickstart < 5 min (compose stack)
+
+The compose stack is the main path; it is the only path covered by a CI execution proof (compose job). The order build → seed → up is mandatory: the broker loads the vault once at startup (`internal/broker` at boot in `cmd/egressguard/main.go`), and `docker compose run` fails on a static IP if the proxy is already running.
+
+### 1. Build the images
+```bash
+docker compose build
+```
+
+### 2. Seed the vault BEFORE `up`
+```bash
+printf '%s' 'ghp_ci_fake_token_not_a_real_secret' \
+  | docker compose run --rm --no-deps -T proxy \
+      vault set -config /etc/egressguard/config.json -id gh_token
+```
+
+### 3. Start the stack
+```bash
+docker compose up -d
+```
+
+### 4. Three scenarios from the sandbox
+```bash
+# A) allowed destination -> 200
+docker compose exec -T sandbox egress-curl -sS -o /dev/null -w '%{http_code}' https://example.com/
+
+# B) destination without a rule -> curl: (56) CONNECT tunnel failed, response 403
+docker compose exec -T sandbox egress-curl -sS -o /dev/null -w '%{http_code}' https://pastebin.com/
+
+# C) placeholder to allowed but unbound host -> 403 deny_placeholder
+docker compose exec -T sandbox egress-curl -sS -o /dev/null -w '%{http_code}' \
+  -H 'Authorization: Bearer EGRESS_PHC_gh' https://example.com/
+
+# D) same placeholder to the bound host (api.github.com) -> secret substituted, 401
+docker compose exec -T sandbox egress-curl -sS -o /dev/null -w '%{http_code}' \
+  -H 'Authorization: Bearer EGRESS_PHC_gh' https://api.github.com/
+```
+
+### 5. Dashboard, export and reset
+Open http://127.0.0.1:9090 in your browser (dashboard, behind the Host/Origin guard). Export verdicts:
+```bash
+curl -s http://127.0.0.1:9090/export.csv
+```
+Full reset (removes the `egress-data` and `egress-ca` volumes):
+```bash
+docker compose down -v
+```
+
+### Expected results
+- `example.com`: `200`, audit `verdict=allow, placeholder=false`.
+- `pastebin.com`: non-zero exit; stderr carries `curl: (56) CONNECT tunnel failed, response 403` (`deny_no_rule`).
+- `EGRESS_PHC_gh` → `example.com`: `403` (`deny_placeholder`, no substitution).
+- `EGRESS_PHC_gh` → `api.github.com`: `401`. The 401 alone does not prove substitution (GitHub returns 401 both for the fake token and for the unsubstituted identity): the proof is the audit line — `host=api.github.com`, `verdict=allow`, `binding=gh`, `placeholder=true` — checked by CI in `/export.csv`.
+- The CSV export (`/export.csv`) carries the same verdicts.
+
+### Local build (secondary)
 ```powershell
 go build -o bin/egressguard ./cmd/egressguard
 ./bin/egressguard -config configs/config.json
 ```
+The internal CA is generated on first boot and persisted to `data/ca.pem` (+ `data/ca.pem.key`, mode `0600`). In the compose demo, the sandbox mounts the `egress-ca` volume read-only and uses `CURL_CA_BUNDLE=/etc/egressguard/ca.pem`, which restricts its trust to this single CA. Adding `data/ca.pem` to a system store (e.g. `ca-certificates`) adds it to the existing roots; this alone does not restrict the sandbox to the MITM CA.
 
-The internal CA is generated on first boot and persisted to `data/ca.pem`
-(+ `data/ca.pem.key`, mode 0600). Install `data/ca.pem` as the sandbox trust
-root (`ca-certificates`) so the sandbox trusts only the MITM CA.
+## Configuration
 
-## Demo (2 minutes)
+A single JSON document. `Load()` starts from `Default()`, overlays the document, then `Validate()` (fail-closed). Source: `internal/config/config.go`.
 
-```powershell
-# allowed destination -> 200
-curl.exe -v --ssl-no-revoke --proxy http://127.0.0.1:8080 --cacert data/ca.pem `
-  --proxy-header "X-EgressGuard-Agent: egtok_demo_7f3c9a" `
-  https://api.github.com/
+| Field | Default (code `Default()`) | Effect |
+|---|---|---|
+| `listen_addr` | `:8080` | Proxy listen address. `:8080` = all interfaces: correct in a container, tighten on a bare host (prod note, §9). |
+| `admin_addr` | `127.0.0.1:9090` | Admin listen address (loopback by default). |
+| `admin_token` | `""` (empty) | If non-empty, requires `Authorization: Bearer <token>` on the admin API. Empty in the demo; prod posture in §9. |
+| `ca_file` | `""` (no coded default) | Path to the persisted CA. Set it explicitly: `data/ca.pem` (local), `/ca/ca.pem` (compose). |
+| `allowed_connect_ports` | `[443]` | Allowed CONNECT ports. Empty list = refuse to start. Out of 1-65535 = refuse. |
+| `max_body_bytes` | `8388608` (`8 << 20`) | Maximum body size. Above it, request rejected (fail-closed). |
+| `upstream_timeout_seconds` | `30` | Per-request upstream budget. `<= 0` falls back to 30 s (`Timeout()`). |
+| `allow_private_networks` | `false` | `true` = SSRF guard disabled (tests only, warning at boot). |
+| `upstream_insecure_skip_verify` | `false` | `true` = no upstream TLS verification. Refused at boot if `listen_addr` is not loopback. |
+| `detect` | default (`DefaultDetectConfig`) | Heuristics. |
+| `broker` | disabled | Brokering. |
+| `policy` | — | Agents and rules (see §6). |
 
-# denied destination -> 403 at CONNECT, logged as deny_no_rule
-curl.exe -v --ssl-no-revoke --proxy http://127.0.0.1:8080 --cacert data/ca.pem `
-  --proxy-header "X-EgressGuard-Agent: egtok_demo_7f3c9a" `
-  https://example.com/
+`detect` — source: `internal/audit/detect.go`, `DefaultDetectConfig()`; zero values fall back to these defaults (`withDefaults()`).
+- `burst_window`: `10s` — burst window.
+- `burst_limit`: `20` — `burst` alert above 20 requests/agent in the window.
+- `large_body_bytes`: `1048576` (1 MiB, `1 << 20`) — `large_upload` alert if body > threshold.
+- `upload_ratio_threshold`: `10` — `upload_ratio` alert if `req_bytes / resp_bytes` > 10.
+- `suspicious_tlds` (JSON): list of full domains — `pastebin.com`, `paste.ee`, `transfer.sh`, `file.io`, `0x0.st`, `webhook.site`, `requestbin.net`, `pipedream.net`, `ngrok.io`, `ngrok-free.app`, `trycloudflare.com`, `burpcollaborator.net`, `oastify.com`, `dnslog.cn`, `interact.sh`, `glot.io`, `termbin.com` — `suspicious_destination` alert if the host or a subdomain matches.
 
-# clear-text HTTP -> 400 (deny_cleartext)
-curl.exe -v --proxy http://127.0.0.1:8080 http://example.com/
+`broker` — `enabled` (bool), `master_key_file`, `vault_file`, `bindings[]` (see §7). If `enabled=true`: `master_key_file` and `vault_file` required, ≥ 1 binding.
+
+## Policy
+
+Source: `internal/policy/policy.go` (`Set`, `Agent`, `Rule`, `Match`, `Validate`) and order in `internal/proxy/proxy.go`.
+
+### Format
+```json
+{
+  "policy": {
+    "agents": [
+      {
+        "name": "demo-agent",
+        "token": "egtok_demo_7f3c9a",
+        "rules": [
+          { "domains": ["api.github.com", "*.githubusercontent.com"], "ports": [443], "methods": ["GET", "POST"] }
+        ]
+      }
+    ]
+  }
+}
 ```
+- `domains`: exact or `*.suffix`. Host normalized (lowercase, trailing dot removed). Empty, or containing `://` or `/`, = invalid.
+- `ports`: empty = `[443]` (never a silent widening). Out of 1-65535 = invalid.
+- `methods`: empty = any. Case-insensitive. `CONNECT` is not an application method (checked on the decrypted request).
+- Agent with no rule, empty/duplicate token, empty name = invalid.
 
-`--ssl-no-revoke` is only needed because Windows curl uses schannel; on Linux
-`--cacert` alone is enough.
+### Evaluation order
+1. Method != `CONNECT` → `deny_cleartext` (400).
+2. Unknown/missing agent token → `deny_unknown_agent` (403).
+3. CONNECT port outside `allowed_connect_ports` → `deny_port` (403).
+4. No rule at CONNECT → `deny_no_rule` (403).
+5. After handshake: request host != CONNECT host → `deny_host_mismatch` (403).
+6. Per-request re-evaluation: no rule → `deny_no_rule` (403).
+7. Placeholder off-binding (broker active) → `deny_placeholder` (403).
+8. Otherwise → `allow`. Any technical failure (leaf cert, TLS handshake, body, provider) → `fail_closed` (500 at CONNECT, 502 in the tunneled exchange; cert/handshake → close without an HTTP response). Nothing leaves before an `allow` verdict.
 
-## Policy operations (Phase 2)
+### Verdicts
+`allow`, `deny_no_rule`, `deny_port`, `deny_unknown_agent`, `deny_host_mismatch`, `deny_placeholder`, `deny_cleartext`, `fail_closed`. Each verdict is logged (agent, method, host, port, path, `req_sha256`, status, binding) — never a secret or a placeholder value.
 
-```powershell
-# inspect (tokens are never rendered)
-curl.exe http://127.0.0.1:9090/policy
-curl.exe http://127.0.0.1:9090/agents
+### Reload
+Triggers: fsnotify (document write, 250 ms debounce), `SIGHUP`, `POST /admin/reload`, `POST /admin/policy`. Each reload is validated then applied (`Set` immutable, swapped atomically). Invalid document → policy unchanged, `egressguard_policy_stale++`, error log.
 
-# reload from disk (same code path as SIGHUP and file watch)
-curl.exe -X POST http://127.0.0.1:9090/admin/reload
+### Anti-SSRF (recap)
+Literal IPs refused; resolution + filtering of private/loopback/link-local/CGNAT/mapped-IPv6 ranges, then dial the validated IP; redirects not followed; each hop re-evaluated by policy.
 
-# push a policy without touching the file (GitOps style)
-curl.exe -X POST -H "Content-Type: application/json" --data-binary "@new-policy.json" `
-  http://127.0.0.1:9090/admin/policy
-```
+Proof level: defaults/verdicts read in `policy.go`/`proxy.go`; reload, SSRF, placeholder normalization, h2 non-leak, close_notify, Host/Origin guard, vault encryption = COVERED BY `go test`.
 
-A rejected document returns 400/500, increments `egressguard_policy_stale`, and
-leaves the running policy untouched. Set `admin_token` in the config to require
-`Authorization: Bearer <token>`.
+## Credential brokering
 
-Reload triggers: `SIGHUP`, file write/create/rename/remove in the config
-directory (fsnotify, 250 ms debounce), `POST /admin/reload`, `POST /admin/policy`.
+Source: `internal/broker/broker.go`, `crypto.go`, `vault.go`.
 
-## Credential brokering (Phase 3)
+Flow: the sandbox only holds `EGRESS_PHC_<id>` placeholders (mandatory prefix). The proxy scans headers, query and body; the placeholder is detected in plain form, percent-encoded (any hex case), or decodable. Exact binding required (agent + host + path `^(?:path)$` + method): off-binding → `deny_placeholder`, no substitution. Valid binding → secrets resolved first (no partial substitution), then substituted (headers in place; query/body rewritten; `Content-Length` recomputed).
 
-The sandbox only ever holds a write-only placeholder (`EGRESS_PHC_<id>`). The
-proxy substitutes the real secret at egress, for one exact binding
-(agent + host + path + method). A placeholder seen anywhere else — including in
-a header sent to an allowlisted but unbound destination — is denied with 403
-and never substituted.
+Limit: the body is buffered (readBody) only if the broker is active (proxy.go: `if p.broker != nil { readBody; broker.Apply }`).
 
-```powershell
-# store a secret (AES-256-GCM, master key sealed 0600 at data/master.key).
-# The value is read from stdin or -value-file, never from argv: a flag value
-# would be visible in /proc/<pid>/cmdline and in the shell history.
-Get-Content token.txt | ./bin/egressguard vault set -config configs/config.broker.json -id gh_token
-./bin/egressguard vault list -config configs/config.broker.json
-
-# run with brokering
-./bin/egressguard -config configs/config.broker.json
-
-# bound destination: the placeholder is replaced, GitHub answers 401/200
-curl.exe --ssl-no-revoke --proxy http://127.0.0.1:8080 --cacert data/ca.pem `
-  --proxy-header "X-EgressGuard-Agent: egtok_demo_7f3c9a" `
-  -H "Authorization: Bearer EGRESS_PHC_gh" https://api.github.com/
-
-# exfiltration attempt: allowlisted host, unbound path -> 403 deny_placeholder
-curl.exe --ssl-no-revoke --proxy http://127.0.0.1:8080 --cacert data/ca.pem `
-  --proxy-header "X-EgressGuard-Agent: egtok_demo_7f3c9a" `
-  -H "Authorization: Bearer EGRESS_PHC_gh" https://example.com/
-```
-
-Bindings live in the config; secrets never do. Audit entries carry
-`"binding":"gh","placeholder":true` and never the secret or the placeholder
-value. Substitution applies to headers, query string and body; the
-`Content-Length` is recomputed after substitution.
-
-Placeholders are matched in plain form, in percent-encoded form (any hex case)
-and in any form that URL-decodes to the placeholder, so percent-encoding cannot
-be used to smuggle a placeholder past detection.
-
-## Admin API protections (Phase 2.5)
-
-Loopback is not a boundary against a browser (DNS rebinding, the Ollama
-CVE-2024-28224 class). The admin handler therefore:
-
-- validates the `Host` header against the configured admin host, `localhost`,
-  `127.0.0.1`, `::1` — anything else gets 400;
-- rejects browser requests carrying a foreign `Origin` or
-  `Sec-Fetch-Site: cross-site` with 403 (non-browser clients without `Origin`
-  are unaffected);
-- requires `Authorization: Bearer <admin_token>` when `admin_token` is set.
-
-## Dashboard & exfiltration heuristics (Phase 4)
-
-The dashboard is embedded in the binary (`embed.FS`, no node_modules) and served
-by the admin listener, so it inherits the Host/Origin/token guard:
-
-- `GET /` &mdash; timeline, filters by agent/verdict, alert panel, 3 s refresh;
-- `GET /requests.json` &mdash; last 500 requests + last 200 alerts;
-- `GET /export.csv`, `GET /export.json` &mdash; filtered export
-  (`?agent=&verdict=`).
-
-Heuristics (`detect` block, thresholds overridable):
-
-| kind | trigger |
-|---|---|
-| `burst` | more than `burst_limit` requests per agent within `burst_window` |
-| `large_upload` | request body above `large_body_bytes` |
-| `upload_ratio` | `req_bytes / resp_bytes` above `upload_ratio_threshold` |
-| `suspicious_destination` | host is a paste/collaborator-style domain (pastebin, webhook.site, ngrok, oastify, &hellip;) |
+Never logged: neither the secret value nor the placeholder value. Entries carry `"binding":"gh","placeholder":true` and `req_sha256`. The audit/CSV `path` field contains `req.URL.RequestURI()` (path + query string): a secret passed as a URL parameter by the agent would therefore appear in the logs/CSV.
 
 ```json
-"detect": { "burst_window": "10s", "burst_limit": 20, "large_body_bytes": 1048576, "upload_ratio_threshold": 10 }
+{ "id": "gh", "agent": "demo-agent", "host": "api.github.com", "path": "/",
+  "methods": ["GET"], "header": "Authorization",
+  "placeholder": "EGRESS_PHC_gh", "secret_id": "gh_token" }
 ```
 
-Alerts are audit events: they are written as JSON lines, counted in
-`egressguard_alerts_total`, and shown in the dashboard.
+Vault: AES-256-GCM, master key in a mode `0600` file. `vault set` reads from stdin (or `-value-file`); terminal refused.
 
-## Tests
+Proof level: flow and non-logging read in `broker.go`; placeholder normalization and encryption = COVERED BY `go test`.
 
-```powershell
-go test ./... -v
-```
+## Admin API / dashboard
 
-`test/integration` covers: allowed forward, unknown domain denied at CONNECT,
-method mismatch denied, wildcard subdomain semantics, clear-text refused,
-non-allowed CONNECT port refused, unknown agent token refused, SSRF ranges
-blocked, file-watch reload (valid + invalid), and `upstream_insecure_skip_verify`
-refused on a non-loopback bind.
+Source: `internal/admin/api.go`, `dashboard.go`, guards (`main.go`: `adminHosts`, `adminOrigins`).
 
-The SIGHUP tests are `//go:build !windows` and run in CI on Linux
-(`.github/workflows/ci.yml`) and in the image build; they are skipped on a
-Windows dev box. Run them with:
+Guard (order): `Host` not in the list → `400`; token if `admin_token` set → `401` (`WWW-Authenticate: Bearer realm="egressguard"`); foreign `Origin` or `Sec-Fetch-Site: cross-site` → `403`. Host list: `localhost`, `127.0.0.1`, `::1` + the configured host.
 
-```bash
-docker run --rm -v "$PWD:/src" -w /src golang:1.27 go test ./... -v
-```
+Endpoints:
+- `GET /healthz` → `ok`
+- `GET /metrics` → `egressguard_requests_total`, `egressguard_allowed_total`, `egressguard_denied_total`, `egressguard_fail_closed_total`, `egressguard_policy_reloads_total`, `egressguard_policy_stale`, `egressguard_alerts_total`
+- `GET /policy` — current policy (tokens never rendered)
+- `GET /agents` — `{name, rules}` (tokens never rendered)
+- `POST /admin/reload` — re-reads disk; invalid → `500`, policy unchanged
+- `POST /admin/policy` — applies a JSON document (max 1 MiB); invalid → `400` + `egressguard_policy_stale++`
+- `GET /` — embedded dashboard
+- `GET /requests.json` — 500 requests + 200 alerts max, filters `?agent=&verdict=`
+- `GET /export.csv`, `GET /export.json` — filters; CSV columns: `ts, agent, method, host, port, path, req_bytes, resp_bytes, status, verdict, rule, binding, placeholder, req_sha256, duration_ms, err` (`path` = `RequestURI()`, path + query)
 
-## DNS in the compose stack (Phase 5, corrected mechanics)
+Proof level: foreign Host → 400 and foreign Origin → 403 PROVEN BY CI (compose job); CSV export consistent with verdicts PROVEN BY CI; the rest COVERED BY `go test`.
 
-On a user-defined Docker network, `dns:` does **not** replace the embedded
-resolver: `resolv.conf` still points at `127.0.0.11`, and the `dns:` values
-become the *upstream* list that the embedded resolver forwards to. Therefore:
+## Deployment security
 
-- sidecar variant: `egressguard-dns` shares the sandbox network namespace
-  (`network_mode: "service:sandbox"`) and compose sets `dns: 127.0.0.1`;
-- separate-container variant: set `dns: <egressguard-dns container IP>`.
+- Containers: `read_only`, `cap_drop: [ALL]`, `no-new-privileges:true`, nonroot (proxy 65532, sandbox and admin-gw 65534), `pids_limit`, `mem_limit`, tmpfs `/tmp`.
+- CA/key separation: `ca.pem` 0644 (sandbox, read-only via volume), `ca.pem.key` 0600 (proxy only, EACCES from the sandbox).
+- Networks: `egress` internal, `outbound` (bridge), `admin` dedicated. The sandbox is not attached to `admin`.
+- Production: `admin_token` mandatory; tightened `listen_addr` (loopback or a dedicated IP); master key rotation; backup of the `egress-data` volume. `data/`/`egress-data` never committed. `upstream_insecure_skip_verify` refused at boot on a non-loopback bind.
+- Dashboard and `admin_token`: the dashboard is a static page with no login screen; with an `admin_token` set, the browser can no longer open it directly. In production, place the dashboard behind a reverse proxy that injects the `Authorization` header, or use the API and export without the dashboard.
 
-Either way the embedded resolver stays reachable from the sandbox, but its only
-upstream is `egressguard-dns`, which resolves allowlisted names only — so it can
-no longer be used as an exfiltration channel. Connecting the sandbox only to
-`internal: true` networks already prevents forwarding to external resolvers;
-the allowlisting resolver is defence in depth, not the boundary.
+## Tests and CI
 
-## Limitations (deliberate)
+| Job | What it proves |
+|---|---|
+| `test` | `go vet`, `go test ./... -v` (SIGHUP: `//go:build !windows`). Coverage: hot reload, SSRF/IP filtering, placeholder URL normalization, upstream h2 non-leak, close_notify, Host/Origin guard, vault encryption, brokering, heuristics. |
+| `docker` | Image build; image run (healthz, CA override, `-ca-file`); hardened smoke (read-only, cap-drop ALL, tmpfs /data). |
+| `compose` | Real stack execution: 403 pastebin (deny_no_rule), 200 example.com (the 200 targets example.com because api.github.com is rate-limited on shared runner IPs), 403 placeholder to unbound host, 401 placeholder to bound host (fake secret), CA key unreadable from the sandbox (EACCES), admin unreachable from the sandbox, direct egress without the proxy blocked, Host evil → 400, Origin evil → 403, CSV export consistent with verdicts. |
 
-- Rotation is a `Provider` callback: only `FileProvider` exists so far; the
-  OIDC/STS-style short-lived provider is Phase 3.1.
-- An upstream that echoes the injected secret back in its response breaks the
-  write-only model; response redaction is Phase 3.1.
-- Placeholders are matched in headers, query and body, but bodies are buffered
-  up to `max_body_bytes` (8 MiB default) and rejected beyond that.
-- Admin API auth is optional (`admin_token`); bind to loopback or a separate
-  admin network.
-- Dashboard history is in memory only (500 requests / 200 alerts); no
-  persistence, no clustering.
-- Heuristics are threshold-based, not ML: tune `detect` per environment.
-- Clear-text HTTP is refused, not inspected.
-- Redirects are not followed by the proxy: each hop is a new proxied request.
-- The sandbox token is spoofable by code inside the sandbox; the real boundary
-  is the network (`internal: true` in the Phase 5 compose).
-- `allow_private_networks` and `upstream_insecure_skip_verify` exist for tests
-  only; the latter is refused at boot on a non-loopback bind.
+Reproduction: follow the Quickstart (build → seed → up, then the scenarios); `go test ./... -v` for the Go suite. Levels: PROVEN BY CI (compose job) for verdict/guard assertions; COVERED BY go test for reload, SSRF, normalization, h2, close_notify, vault; NOT EXECUTED for Helm chart, OIDC/STS rotation, response redaction, mTLS per sandbox, allowlisted DNS resolver, audit persistence.
+
+## Deliberate limitations
+
+- No QUIC / HTTP/2 upstream (upstream forced to HTTP/1.1, `close_notify` always sent).
+- No response-body DLP.
+- Sandbox token spoofable by code inside; mTLS per sandbox on the backlog.
+- No response redaction (only the request body is buffered if the broker is active).
+- In-memory audit (500 requests / 200 alerts).
+- HTTP/1.1 only; single-node; Compose >= 2.33.
+- The audit/CSV `path` field contains the request `RequestURI()` (path + query string): a secret passed as a URL parameter by the agent would appear in the logs and CSV.
+- The demo's 401 is verified in the audit (binding=gh, placeholder=true).
+- The CI 200 test targets example.com because api.github.com is rate-limited on shared runner IPs (GitHub is still used for the substitution's 401).
+
+## Troubleshooting
+
+- `curl: (56) ... unexpected eof` after a complete HTTP response (e.g. on the 401 response): the TCP tunnel was closed without a TLS `close_notify`. Locked down by Go regression tests (commit 14ad411).
+- Unframed h2 response that blocks the client until timeout: an unframed HTTP/2 response; the proxy forces HTTP/1.1 on the exchange, the upstream h2 must not leak. Locked down by Go regression tests (commit 64de8b5).
+- Unexpected `deny_placeholder`: the placeholder is present but the binding (agent + host + path + method) does not match the destination; or the vault was not loaded (order build → seed → up).
+- Admin unreachable: Host/Origin check, or the admin listener is not published (admin-gw socat on 127.0.0.1:9090), or `admin_token` required.
+- `gw_priority` ignored if Docker Engine < 28: the default route is lost; the stack fails or outbound connections are blocked (fail-closed).
+
+## Backlog / roadmap, Security, License
+
+Backlog (NOT EXECUTED): Helm chart, OIDC/STS rotation, response redaction, mTLS per sandbox, allowlisted DNS resolver, audit persistence, dashboard pagination, HTTP/2 upstream, WebSocket, allow-cleartext.
+
+License: MIT (see `LICENSE`).
