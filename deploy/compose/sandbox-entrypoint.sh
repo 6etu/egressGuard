@@ -28,4 +28,18 @@ until [ -r /etc/egressguard/ca.pem ]; do
   sleep 0.2
 done
 
+# When mTLS is required the proxy publishes a per-agent client key next to the
+# CA. Wait for it so the sandbox never starts unable to authenticate.
+if [ -n "${EGRESS_CLIENT_KEY:-}" ]; then
+  i=0
+  until [ -r "$EGRESS_CLIENT_KEY" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 150 ]; then
+      echo "sandbox: $EGRESS_CLIENT_KEY is not readable (mTLS client key missing)" >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+fi
+
 exec "$@"

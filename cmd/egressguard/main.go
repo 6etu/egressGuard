@@ -49,6 +49,11 @@ func main() {
 	if cfg.AllowPrivateNetworks {
 		log.Printf("egressguard: WARNING allow_private_networks is enabled: SSRF guard is OFF (tests only)")
 	}
+	if cfg.MTLS.Required {
+		log.Printf("egressguard: mTLS required: sandboxes must present a client certificate signed by the internal CA (CN must match the agent)")
+	} else {
+		log.Printf("egressguard: WARNING mTLS is disabled: the X-EgressGuard-Agent token is spoofable by code inside the sandbox (set mtls.required=true in production)")
+	}
 	if cfg.AdminToken == "" {
 		host := cfg.AdminAddr
 		if h, _, err := net.SplitHostPort(cfg.AdminAddr); err == nil {
@@ -65,6 +70,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("egressguard: %v", err)
 	}
+	defer p.Close()
 	if cfg.Broker.Enabled {
 		key, err := broker.LoadOrCreateKey(cfg.Broker.MasterKeyFile)
 		if err != nil {
