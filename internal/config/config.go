@@ -20,18 +20,30 @@ import (
 )
 
 type Config struct {
-	ListenAddr                 string     `json:"listen_addr"`
-	AdminAddr                  string     `json:"admin_addr"`
-	AdminToken                 string     `json:"admin_token"`
-	CAFile                     string     `json:"ca_file"`
-	AllowedConnectPorts        []int      `json:"allowed_connect_ports"`
-	MaxBodyBytes               int64      `json:"max_body_bytes"`
-	UpstreamTimeoutSeconds     int        `json:"upstream_timeout_seconds"`
-	AllowPrivateNetworks       bool           `json:"allow_private_networks"`
-	UpstreamInsecureSkipVerify bool           `json:"upstream_insecure_skip_verify"`
-	Broker                     BrokerConfig   `json:"broker"`
+	ListenAddr                 string             `json:"listen_addr"`
+	AdminAddr                  string             `json:"admin_addr"`
+	AdminToken                 string             `json:"admin_token"`
+	CAFile                     string             `json:"ca_file"`
+	AllowedConnectPorts        []int              `json:"allowed_connect_ports"`
+	MaxBodyBytes               int64              `json:"max_body_bytes"`
+	UpstreamTimeoutSeconds     int                `json:"upstream_timeout_seconds"`
+	AllowPrivateNetworks       bool               `json:"allow_private_networks"`
+	UpstreamInsecureSkipVerify bool               `json:"upstream_insecure_skip_verify"`
+	MTLS                       MTLSConfig         `json:"mtls"`
+	Broker                     BrokerConfig       `json:"broker"`
 	Detect                     audit.DetectConfig `json:"detect"`
-	Policy                     policy.Set     `json:"policy"`
+	Policy                     policy.Set         `json:"policy"`
+}
+
+// MTLSConfig turns on mutual TLS between the proxy and the sandboxes. When
+// Required is true the proxy mints a short-lived client certificate per agent
+// at boot (signed by the internal CA) and rejects any CONNECT whose TLS client
+// certificate is missing, does not chain to the internal CA, or whose
+// CommonName does not match the token-resolved agent. This is the real fix for
+// the spoofable X-EgressGuard-Agent token: a stolen token is useless without
+// the private key that never leaves the sandbox volume.
+type MTLSConfig struct {
+	Required bool `json:"required"`
 }
 
 // BrokerConfig holds the credential brokering settings. Secrets live in the

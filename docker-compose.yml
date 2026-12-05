@@ -86,6 +86,16 @@ services:
     environment:
       # Demo identity, not a credential: it only grants the policy above.
       EGRESS_AGENT_TOKEN: "egtok_demo_7f3c9a"
+      # mTLS client identity (minted by the proxy at boot, signed by the CA).
+      # Each agent gets its own sub-directory under the shared CA volume.
+      EGRESS_CLIENT_CERT: /etc/egressguard/demo-agent/cert.pem
+      EGRESS_CLIENT_KEY: /etc/egressguard/demo-agent/key.pem
+    # The client key is written 0640 by the proxy (uid 65532). Grant the
+    # sandbox that supplementary group so it can read its own key without
+    # making the key world-readable. The CA private key stays 0600 and is
+    # therefore still unreadable here (asserted by the compose CI job).
+    group_add:
+      - "65532"
     volumes:
       - egress-ca:/etc/egressguard:ro
     networks: [egress]

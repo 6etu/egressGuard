@@ -7,6 +7,9 @@
   "upstream_timeout_seconds": 30,
   "allow_private_networks": false,
   "upstream_insecure_skip_verify": false,
+  "mtls": {
+    "required": true
+  },
   "detect": {
     "burst_window": "60s",
     "burst_limit": 2,

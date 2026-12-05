@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -39,8 +40,12 @@ type Cache struct {
 	caKey  *ecdsa.PrivateKey
 	caPEM  []byte
 	leaves map[string]*leaf
-	max    int
-	ttl    time.Duration
+	// clients caches the per-agent client certificates used for mutual TLS.
+	// They are signed by the same internal CA the sandbox trusts, so the proxy
+	// can verify them without any third-party root.
+	clients map[string]*leaf
+	max     int
+	ttl     time.Duration
 }
 
 // New loads the CA from caFile when present, otherwise generates one and
@@ -54,7 +59,7 @@ func New(caFile string, maxEntries int, ttl time.Duration) (*Cache, error) {
 	if ttl <= 0 {
 		ttl = leafAhead
 	}
-	c := &Cache{leaves: map[string]*leaf{}, max: maxEntries, ttl: ttl}
+	c := &Cache{leaves: map[string]*leaf{}, clients: map[string]*leaf{}, max: maxEntries, ttl: ttl}
 	if caFile != "" {
 		if err := c.load(caFile); err == nil {
 			return c, nil
@@ -176,15 +181,237 @@ func (c *Cache) CAPool() *x509.CertPool {
 
 // ConfigFor returns a TLS server config presenting a leaf for host.
 func (c *Cache) ConfigFor(host string) (*tls.Config, error) {
+	return c.ServerConfigFor(host, false)
+}
+
+// ServerConfigFor returns a TLS server config presenting a leaf for host. When
+// requireClient is true the server also demands a client certificate signed by
+// the internal CA (mutual TLS): the chain is verified against the same root the
+// sandbox installs, and the caller is expected to bind the authenticated
+// identity to an agent (see Proxy.handleConnect).
+func (c *Cache) ServerConfigFor(host string, requireClient bool) (*tls.Config, error) {
 	cert, err := c.leafFor(host)
 	if err != nil {
 		return nil, err
 	}
-	return &tls.Config{
+	cfg := &tls.Config{
 		Certificates: []tls.Certificate{*cert},
 		MinVersion:   tls.VersionTLS12,
 		NextProtos:   []string{"http/1.1"},
-	}, nil
+	}
+	if requireClient {
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = c.CAPool()
+	}
+	return cfg, nil
+}
+
+// ClientCertFor returns a short-lived client certificate for agent, signed by
+// the internal CA with the clientAuth extended key usage. The certificate
+// CommonName is the agent name verbatim: agent names are not hostnames and are
+// never normalised, so the proxy can compare the CN to the raw agent name. The
+// proxy binds it to the token-resolved agent after the handshake. Results are
+// cached until shortly before expiry.
+func (c *Cache) ClientCertFor(agent string) (*tls.Certificate, error) {
+	return c.clientCert(agent, false)
+}
+
+// clientCert mints a client certificate for agent. When force is false a cached
+// certificate still valid for at least a minute is reused. When force is true
+// (renewal) a fresh certificate is issued reusing the existing key pair, so the
+// published key file never changes and the cert and key on disk can never
+// disagree (which would break the sandbox for the duration of a renewal).
+func (c *Cache) clientCert(agent string, force bool) (*tls.Certificate, error) {
+	if agent == "" {
+		return nil, errors.New("certcache: empty agent name")
+	}
+	now := time.Now()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if l, ok := c.clients[agent]; ok {
+		if !force && l.exp.After(now.Add(time.Minute)) {
+			return l.cert, nil
+		}
+		// Renewal (or near expiry): reuse the key pair, issue a new certificate.
+		key, ok := l.cert.PrivateKey.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("certcache: cached client key is not ECDSA")
+		}
+		der, tmpl, err := c.signClientCert(agent, &key.PublicKey, now)
+		if err != nil {
+			return nil, err
+		}
+		cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+		c.clients[agent] = &leaf{cert: cert, exp: tmpl.NotAfter}
+		return cert, nil
+	}
+
+	// First mint: a brand new key pair.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, tmpl, err := c.signClientCert(agent, &key.PublicKey, now)
+	if err != nil {
+		return nil, err
+	}
+	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	c.clients[agent] = &leaf{cert: cert, exp: tmpl.NotAfter}
+	return cert, nil
+}
+
+// signClientCert builds and signs the client certificate template for agent.
+func (c *Cache) signClientCert(agent string, pub *ecdsa.PublicKey, now time.Time) ([]byte, *x509.Certificate, error) {
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: agent, Organization: []string{"EgressGuard"}},
+		NotBefore:    now.Add(-leafBack),
+		NotAfter:     now.Add(c.ttl),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.ca, pub, c.caKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	return der, tmpl, nil
+}
+
+// ClientTTL is the lifetime of a minted client certificate. The proxy renews at
+// half this interval.
+func (c *Cache) ClientTTL() time.Duration { return c.ttl }
+
+// PersistClientCert mints (or reuses) the client certificate for agent and
+// publishes it under dir/<agent>/cert.pem (0644) and dir/<agent>/key.pem
+// (0640). Each agent gets its own sub-directory so a deployment that mounts a
+// single sub-directory per sandbox cannot read another agent's key. The key is
+// group-readable so a sandbox running as a different uid but sharing the
+// proxy's group can read it, while it stays unreadable to every other uid (in
+// particular the CA private key at 0600 is unaffected). When dir is empty the
+// certificate is only cached in memory and no file is written, which is what
+// in-process tests use.
+func (c *Cache) PersistClientCert(dir, agent string) (certPath, keyPath string, err error) {
+	return c.persist(dir, agent, false)
+}
+
+func (c *Cache) persist(dir, agent string, force bool) (certPath, keyPath string, err error) {
+	cert, err := c.clientCert(agent, force)
+	if err != nil {
+		return "", "", err
+	}
+	if dir == "" {
+		return "", "", nil
+	}
+	sub := filepath.Join(dir, safeName(agent))
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		return "", "", err
+	}
+	certPath = filepath.Join(sub, "cert.pem")
+	keyPath = filepath.Join(sub, "key.pem")
+
+	key, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return "", "", errors.New("certcache: client key is not ECDSA")
+	}
+	keyDer, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return "", "", err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDer})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+
+	// Certificate first, then key, each via a temp file + atomic rename so the
+	// sandbox never sees a half-written file and never sees a key without its
+	// certificate. The explicit chmod defeats a restrictive umask: 0640 would
+	// otherwise become 0600 under umask 077 and the sandbox could not read it.
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
+		return "", "", err
+	}
+	if err := writeFileAtomic(keyPath, keyPEM, 0o640); err != nil {
+		return "", "", err
+	}
+	return certPath, keyPath, nil
+}
+
+// writeFileAtomic writes data to path via a temp file in the same directory and
+// an atomic rename, then applies perm explicitly so the result is independent of
+// the process umask.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".egressguard-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// StartRenewer starts a background loop that force-renews and republishes every
+// agent's client certificate every interval (call it with ttl/2). It returns a
+// stop function. A non-positive interval or nil agents disables the loop and
+// returns a no-op stop.
+func (c *Cache) StartRenewer(dir string, interval time.Duration, agents func() []string, onError func(error)) func() {
+	if interval <= 0 || agents == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var once sync.Once
+	stop := func() { once.Do(func() { close(done) }) }
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				for _, a := range agents() {
+					if _, _, err := c.persist(dir, a, true); err != nil && onError != nil {
+						onError(err)
+					}
+				}
+			}
+		}
+	}()
+	return stop
+}
+
+// safeName maps an agent name to a filesystem-safe base name so a hostile or
+// unusual agent name can never escape dir or collide with the CA files.
+func safeName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "_"
+	}
+	return b.String()
 }
 
 func (c *Cache) leafFor(host string) (*tls.Certificate, error) {

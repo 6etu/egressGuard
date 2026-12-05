@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -56,6 +57,16 @@ type Proxy struct {
 	transport *http.Transport
 	m         *Metrics
 	broker    *broker.Broker
+	renewStop func()
+}
+
+// Close stops background workers (the mTLS client-certificate renewer). It is
+// safe to call once and safe to call when mTLS is disabled.
+func (p *Proxy) Close() {
+	if p.renewStop != nil {
+		p.renewStop()
+		p.renewStop = nil
+	}
 }
 
 // SetBroker enables credential brokering. A nil broker disables it.
@@ -82,6 +93,32 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 	p.pol.Store(&cfg.Policy)
 	p.log.SetDetection(cfg.Detect)
 	p.log.OnAlert = func(a audit.Alert) { p.m.Alerts.Add(1) }
+	// Mutual TLS: mint and publish a client certificate for every agent so the
+	// sandbox can present it on CONNECT. Fail-closed at boot: if a client cert
+	// cannot be minted or written, the proxy refuses to start rather than
+	// silently running without the mTLS boundary.
+	if cfg.MTLS.Required {
+		dir := caDir(cfg.CAFile)
+		for _, a := range cfg.Policy.Agents {
+			if _, _, err := cc.PersistClientCert(dir, a.Name); err != nil {
+				return nil, fmt.Errorf("mtls: client cert for agent %q: %w", a.Name, err)
+			}
+		}
+		// Renew client certificates at half their lifetime so the files on disk
+		// never expire under a long-lived sandbox. The agent set is re-read from
+		// the live policy on every tick, so agents added by a reload are covered.
+		p.renewStop = cc.StartRenewer(dir, cc.ClientTTL()/2, func() []string {
+			set := p.pol.Load()
+			out := make([]string, 0, len(set.Agents))
+			for _, a := range set.Agents {
+				out = append(out, a.Name)
+			}
+			return out
+		}, func(err error) {
+			p.m.FailClosed.Add(1)
+			p.log.Log(audit.Entry{Verdict: "fail_closed", Err: "mtls: renew client cert: " + err.Error()})
+		})
+	}
 	p.transport = &http.Transport{
 		DialContext: p.dialContext,
 		// The proxy always speaks HTTP/1.1 to the sandbox. An HTTP/2
@@ -108,6 +145,28 @@ func (p *Proxy) SetPolicy(s *policy.Set) {
 		return
 	}
 	p.pol.Store(s)
+	// A reload may introduce new agents: publish their client certificates so
+	// mTLS keeps working without a restart. A failure here is logged, not fatal:
+	// the already-running agents keep their existing certs, and a new agent that
+	// cannot get a cert simply cannot connect (fail-closed at CONNECT).
+	if p.cfg.MTLS.Required {
+		dir := caDir(p.cfg.CAFile)
+		for _, a := range s.Agents {
+			if _, _, err := p.certs.PersistClientCert(dir, a.Name); err != nil {
+				p.log.Log(audit.Entry{Verdict: "fail_closed",
+					Err: "mtls: persist client cert for agent " + a.Name + ": " + err.Error()})
+			}
+		}
+	}
+}
+
+// caDir returns the directory that holds ca_file (where client certificates are
+// published), or "" when no CA file is configured (in-memory only).
+func caDir(caFile string) string {
+	if caFile == "" {
+		return ""
+	}
+	return filepath.Dir(caFile)
 }
 
 // Metrics exposes the counters for the admin handler.
@@ -244,12 +303,28 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tlsCfg, err := p.certs.ConfigFor(host)
+	tlsCfg, err := p.certs.ServerConfigFor(host, p.cfg.MTLS.Required)
 	if err != nil {
 		p.m.FailClosed.Add(1)
 		p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
 			Err: "leaf certificate generation failed", DurationMS: time.Since(start).Milliseconds()})
 		return
+	}
+	if p.cfg.MTLS.Required {
+		// Bind the authenticated client certificate to the agent resolved from
+		// the token: a valid cert for a different agent must not open this
+		// tunnel. RequireAndVerifyClientCert already proved the chain and the
+		// clientAuth EKU; this proves the identity.
+		want := agent.Name
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("mtls: client presented no certificate")
+			}
+			if got := cs.PeerCertificates[0].Subject.CommonName; got != want {
+				return fmt.Errorf("mtls: client certificate CN %q does not match agent %q", got, want)
+			}
+			return nil
+		}
 	}
 	tconn = tls.Server(&bufferedConn{Conn: conn, r: brw.Reader}, tlsCfg)
 	// The sandbox side is untrusted: bound the handshake so a client that
@@ -258,8 +333,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	_ = conn.SetDeadline(time.Now().Add(p.cfg.Timeout()))
 	if err := tconn.HandshakeContext(context.Background()); err != nil {
 		p.m.FailClosed.Add(1)
+		reason := "TLS handshake with sandbox failed"
+		if p.cfg.MTLS.Required {
+			reason = "mTLS handshake with sandbox failed"
+		}
 		p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
-			Err: "TLS handshake with sandbox failed", DurationMS: time.Since(start).Milliseconds()})
+			Err: reason + ": " + err.Error(), DurationMS: time.Since(start).Milliseconds()})
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
