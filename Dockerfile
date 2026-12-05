@@ -7,9 +7,12 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/egressguard ./cmd/egressguard
 # .keep makes Docker populate the named volumes with this directory's ownership
-# (65532) instead of leaving the volume root owned by root.
+# (65532) instead of leaving the volume root owned by root: an empty image
+# directory does not transfer ownership, a non-empty one does. Every per-agent
+# cert dir and the audit dir need a .keep for the nonroot proxy to write to them.
 RUN mkdir -p /out/data /out/ca /out/certs/demo-agent /out/certs/other-agent /out/audit \
- && touch /out/data/.keep /out/ca/.keep
+ && touch /out/data/.keep /out/ca/.keep \
+           /out/certs/demo-agent/.keep /out/certs/other-agent/.keep /out/audit/.keep
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build --chown=65532:65532 /out/egressguard /egressguard
