@@ -80,6 +80,26 @@ func (v *Vault) Get(key []byte, id string) (string, error) {
 	return string(pt), nil
 }
 
+// Rekey re-encrypts every secret from oldKey to newKey. It is all-or-nothing:
+// if any secret fails to decrypt, the vault is left unchanged (no half-encrypted
+// vault is ever written).
+func (v *Vault) Rekey(oldKey, newKey []byte) error {
+	ns := make(map[string]string, len(v.Secrets))
+	for id, enc := range v.Secrets {
+		pt, err := open(oldKey, enc)
+		if err != nil {
+			return fmt.Errorf("broker: rekey secret %q: %w", id, err)
+		}
+		enc2, err := seal(newKey, pt)
+		if err != nil {
+			return fmt.Errorf("broker: rekey secret %q: %w", id, err)
+		}
+		ns[id] = enc2
+	}
+	v.Secrets = ns
+	return nil
+}
+
 // IDs returns the stored secret ids (never the values).
 func (v *Vault) IDs() []string {
 	out := make([]string, 0, len(v.Secrets))

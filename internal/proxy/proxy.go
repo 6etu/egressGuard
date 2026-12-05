@@ -6,7 +6,9 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -72,7 +74,10 @@ func (p *Proxy) Close() {
 // SetBroker enables credential brokering. A nil broker disables it.
 func (p *Proxy) SetBroker(b *broker.Broker) { p.broker = b }
 
-var errBodyTooLarge = errors.New("request body exceeds max_body_bytes")
+var (
+	errBodyTooLarge = errors.New("request body exceeds max_body_bytes")
+	errEchoDetected = errors.New("upstream response echoed a secret or placeholder")
+)
 
 // New builds a proxy. It fails (returns error) rather than starting with a
 // half-applied configuration.
@@ -337,8 +342,21 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("mtls: client presented no certificate")
 			}
-			if got := cs.PeerCertificates[0].Subject.CommonName; got != want {
-				return fmt.Errorf("mtls: client certificate CN %q does not match agent %q", got, want)
+			leaf := cs.PeerCertificates[0]
+			// CN and SAN must both designate exactly the same agent: no
+			// prefix, no empty string, no wildcard. Exact comparison only.
+			if got := leaf.Subject.CommonName; got == "" || got != want {
+				return fmt.Errorf("mtls: client certificate CN %q does not exactly match agent %q", got, want)
+			}
+			if len(leaf.DNSNames) != 1 || leaf.DNSNames[0] != want {
+				return fmt.Errorf("mtls: client certificate SAN %v does not exactly match agent %q", leaf.DNSNames, want)
+			}
+			// The chain and identity prove the agent; the key check proves the
+			// certificate is still current (a rotated-out key stops working
+			// after the grace window, even though the CA would still trust it).
+			pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+			if !ok || !p.certs.AcceptClientKey(want, pub) {
+				return fmt.Errorf("mtls: client key for agent %q is not current (rotated or unknown)", want)
 			}
 			return nil
 		}
@@ -499,6 +517,23 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		// protocol version: an "HTTP/2.0" status line with no framing makes
 		// an HTTP/1.1 client wait for a close that keep-alive never sends.
 		resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
+
+		// Echo protection: on a host that has a binding, buffer the whole
+		// response and scan it for the substituted secret or the placeholder
+		// BEFORE any byte reaches the sandbox. Nothing is streamed until the
+		// scan completes: a streamed-then-cut response would already have
+		// leaked the secret. This is not DLP (a re-encoded secret still
+		// passes); it closes the plain echo case.
+		if p.broker != nil && p.broker.HasBindingForHost(agentName, reqHost) {
+			clean, serr := p.scanResponseBody(tconn, resp, agentName, reqHost, reqPort, req, reqStart, outcome.BindingID)
+			if serr != nil {
+				_ = resp.Body.Close()
+				cancel()
+				return
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(clean))
+			resp.ContentLength = int64(len(clean))
+		}
 		// The sandbox can be as slow as it wants reading the response; bound
 		// the write so a client that stops reading cannot pin the goroutine.
 		_ = tconn.SetWriteDeadline(time.Now().Add(p.cfg.Timeout()))
@@ -523,6 +558,55 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// scanResponseBody buffers and scans an upstream response for an echoed secret
+// or placeholder. It returns the clean bytes on success; on any problem it logs
+// fail_closed (host, binding, reason only — never the secret) and writes 502.
+func (p *Proxy) scanResponseBody(tconn net.Conn, resp *http.Response, agent, host string, port int,
+	req *http.Request, start time.Time, binding string) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, p.cfg.MaxBodyBytes+1))
+	if err != nil || int64(len(body)) > p.cfg.MaxBodyBytes {
+		p.failEcho(tconn, agent, host, port, req, start, binding, "response read failed or too large")
+		return nil, errBodyTooLarge
+	}
+	scan := body
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Encoding")), "gzip") {
+		gz, gerr := gzip.NewReader(bytes.NewReader(body))
+		if gerr != nil {
+			p.failEcho(tconn, agent, host, port, req, start, binding, "gzip decode failed")
+			return nil, gerr
+		}
+		dec, derr := io.ReadAll(io.LimitReader(gz, p.cfg.MaxBodyBytes+1))
+		_ = gz.Close()
+		if derr != nil {
+			p.failEcho(tconn, agent, host, port, req, start, binding, "gzip decode failed")
+			return nil, derr
+		}
+		scan = dec
+	}
+	tokens, terr := p.broker.ResponseTokens(context.Background(), agent, host)
+	if terr != nil {
+		p.failEcho(tconn, agent, host, port, req, start, binding, "secret resolve failed")
+		return nil, terr
+	}
+	for _, tok := range tokens {
+		if tok != "" && bytes.Contains(scan, []byte(tok)) {
+			p.failEcho(tconn, agent, host, port, req, start, binding, "echo_detected")
+			return nil, errEchoDetected
+		}
+	}
+	return body, nil
+}
+
+func (p *Proxy) failEcho(tconn net.Conn, agent, host string, port int, req *http.Request,
+	start time.Time, binding, reason string) {
+	p.m.Requests.Add(1)
+	p.m.FailClosed.Add(1)
+	p.log.Log(audit.Entry{Agent: agent, Method: req.Method, Host: host, Port: port,
+		Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery),
+		Verdict: "fail_closed", Binding: binding, Err: reason, DurationMS: time.Since(start).Milliseconds()})
+	writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 }
 
 // querySHA256 hashes the raw query string so a secret passed as a URL

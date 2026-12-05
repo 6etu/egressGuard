@@ -23,7 +23,7 @@ type Config struct {
 	ListenAddr                 string             `json:"listen_addr"`
 	AdminAddr                  string             `json:"admin_addr"`
 	AdminToken                 string             `json:"admin_token"`
-	InsecureAllowOpenAdmin     bool               `json:"insecure_allow_open_admin"`
+	InsecureAllowOpenAdmin     bool               `json:"-"`
 	CAFile                     string             `json:"ca_file"`
 	AllowedConnectPorts        []int              `json:"allowed_connect_ports"`
 	MaxBodyBytes               int64              `json:"max_body_bytes"`
@@ -46,7 +46,7 @@ type Config struct {
 // the private key that never leaves the sandbox volume.
 type MTLSConfig struct {
 	Required              bool   `json:"required"`
-	InsecureAllowDisabled bool   `json:"insecure_allow_disabled"`
+	InsecureAllowDisabled bool   `json:"-"`
 	ClientDir             string `json:"client_dir"`
 }
 
@@ -174,6 +174,22 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg := Default()
+	// The insecure escape hatches are env-only: a boolean committed in the
+	// config file is the same forgotten-in-prod mistake, so refuse it here.
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err == nil {
+		if _, ok := probe["insecure_allow_open_admin"]; ok {
+			return nil, fmt.Errorf("%s: insecure_allow_open_admin must be set via env EGRESS_INSECURE_ALLOW_OPEN_ADMIN, not in the config file", path)
+		}
+		if mraw, ok := probe["mtls"]; ok {
+			var m map[string]json.RawMessage
+			if json.Unmarshal(mraw, &m) == nil {
+				if _, ok := m["insecure_allow_disabled"]; ok {
+					return nil, fmt.Errorf("%s: mtls.insecure_allow_disabled must be set via env EGRESS_MTLS_INSECURE_ALLOW_DISABLED, not in the config file", path)
+				}
+			}
+		}
+	}
 	if err := json.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}

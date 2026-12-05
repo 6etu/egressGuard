@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,6 +43,16 @@ func main() {
 	}
 	if *caFile != "" {
 		cfg.CAFile = *caFile
+	}
+	// Insecure escape hatches are env-only (never in the config file). Using one
+	// is itself a fail-closed event, so log it loudly.
+	if os.Getenv("EGRESS_INSECURE_ALLOW_OPEN_ADMIN") == "true" {
+		cfg.InsecureAllowOpenAdmin = true
+		log.Printf("egressguard: fail_closed: insecure_allow_open_admin enabled via env (open admin API allowed)")
+	}
+	if os.Getenv("EGRESS_MTLS_INSECURE_ALLOW_DISABLED") == "true" {
+		cfg.MTLS.InsecureAllowDisabled = true
+		log.Printf("egressguard: fail_closed: mtls.insecure_allow_disabled enabled via env (disabled mTLS allowed)")
 	}
 	// Refuse to start on an open admin or disabled mTLS on a non-loopback bind,
 	// unless the explicit escape hatch is set (fail-closed at boot).
@@ -249,6 +260,32 @@ func runVault(cfgPath string, args []string) {
 			log.Fatalf("vault set: %v", err)
 		}
 		fmt.Printf("stored %s\n", *id)
+	case "rekey":
+		// New master key on stdin (base64 of 32 bytes), never in argv.
+		newKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(readSecretStdin()))
+		if err != nil || len(newKey) != 32 {
+			log.Fatal("vault rekey: new master key must be base64 of 32 bytes on stdin")
+		}
+		oldKey, err := broker.LoadOrCreateKey(cfg.Broker.MasterKeyFile)
+		if err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		vault, err := broker.LoadVault(cfg.Broker.VaultFile)
+		if err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		if err := vault.Rekey(oldKey, newKey); err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		// All-or-nothing at the vault level (Rekey is in-memory); write the new
+		// key then the vault, both atomically. Restart the proxy afterwards.
+		if err := broker.WriteKey(cfg.Broker.MasterKeyFile, newKey); err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		if err := vault.Save(cfg.Broker.VaultFile); err != nil {
+			log.Fatalf("vault rekey: %v", err)
+		}
+		fmt.Println("rekeyed")
 	default:
 		log.Fatalf("vault: unknown command %q", args[0])
 	}

@@ -1,11 +1,15 @@
 package certcache
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -142,44 +146,38 @@ func TestSafeName(t *testing.T) {
 	}
 }
 
-func TestClientCertRenewReusesKey(t *testing.T) {
-	dir := t.TempDir()
-	c, err := New(filepath.Join(dir, "ca.pem"), 0, time.Hour)
+func TestClientCertRotation(t *testing.T) {
+	c, err := New("", 0, time.Hour)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	certPath1, keyPath1, err := c.PersistClientCert(dir, "agent-r")
+	cert1, err := c.ClientCertFor("agent-r")
 	if err != nil {
-		t.Fatalf("persist: %v", err)
+		t.Fatalf("ClientCertFor: %v", err)
 	}
-	cert1, err := os.ReadFile(certPath1)
-	if err != nil {
-		t.Fatalf("read cert: %v", err)
-	}
-	key1, err := os.ReadFile(keyPath1)
-	if err != nil {
-		t.Fatalf("read key: %v", err)
+	key1 := cert1.PrivateKey.(*ecdsa.PrivateKey)
+	if !c.AcceptClientKey("agent-r", &key1.PublicKey) {
+		t.Fatal("current key not accepted")
 	}
 
-	// Force a renewal, exactly what the background renewer does at ttl/2.
-	certPath2, keyPath2, err := c.publishClientCert(dir, "agent-r", true)
+	// Force a rotation, exactly what the background renewer does at ttl/2.
+	cert2, err := c.clientCert("agent-r", true)
 	if err != nil {
-		t.Fatalf("renew: %v", err)
+		t.Fatalf("rotate: %v", err)
 	}
-	cert2, err := os.ReadFile(certPath2)
-	if err != nil {
-		t.Fatalf("read renewed cert: %v", err)
+	key2 := cert2.PrivateKey.(*ecdsa.PrivateKey)
+	if key1.D.Cmp(key2.D) == 0 {
+		t.Fatal("rotation did not change the key pair")
 	}
-	key2, err := os.ReadFile(keyPath2)
-	if err != nil {
-		t.Fatalf("read renewed key: %v", err)
+	if !c.AcceptClientKey("agent-r", &key2.PublicKey) {
+		t.Fatal("new key not accepted")
 	}
-
-	if string(cert1) == string(cert2) {
-		t.Fatal("renewal did not issue a new certificate")
+	if !c.AcceptClientKey("agent-r", &key1.PublicKey) {
+		t.Fatal("previous key not accepted during the grace window")
 	}
-	if string(key1) != string(key2) {
-		t.Fatal("renewal changed the key pair; the on-disk cert/key would disagree during the swap")
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if c.AcceptClientKey("agent-r", &other.PublicKey) {
+		t.Fatal("an unknown key was accepted")
 	}
 }
 
@@ -213,6 +211,39 @@ func TestPersistClientCertCombined(t *testing.T) {
 		}
 		if perm := fi.Mode().Perm(); perm != 0o640 {
 			t.Fatalf("client.pem mode = %o, want 640", perm)
+		}
+	}
+}
+
+func TestClientCertSAN(t *testing.T) {
+	c, err := New("", 0, time.Hour)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cert, err := c.ClientCertFor("agent-s")
+	if err != nil {
+		t.Fatalf("ClientCertFor: %v", err)
+	}
+	parsed, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(parsed.DNSNames) != 1 || parsed.DNSNames[0] != "agent-s" {
+		t.Fatalf("SAN = %v, want [agent-s]", parsed.DNSNames)
+	}
+	if parsed.Subject.CommonName != "agent-s" {
+		t.Fatalf("CN = %q, want agent-s", parsed.Subject.CommonName)
+	}
+}
+
+func TestClientCertRejectsInvalidAgentID(t *testing.T) {
+	c, err := New("", 0, time.Hour)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, bad := range []string{"", "Demo-Agent", "a_b", "a b", "a/b", strings.Repeat("a", 65)} {
+		if _, err := c.ClientCertFor(bad); err == nil {
+			t.Fatalf("expected invalid agent id %q to be rejected", bad)
 		}
 	}
 }

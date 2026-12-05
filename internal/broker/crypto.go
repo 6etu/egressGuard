@@ -48,6 +48,23 @@ func LoadOrCreateKey(path string) ([]byte, error) {
 	return key, nil
 }
 
+// WriteKey writes the master key atomically with 0600 permissions.
+func WriteKey(path string, key []byte) error {
+	if len(key) != keyLen {
+		return fmt.Errorf("broker: master key must be %d bytes, got %d", keyLen, len(key))
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, key, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // seal encrypts with AES-256-GCM and returns base64(nonce||ciphertext).
 func seal(key, plaintext []byte) (string, error) {
 	block, err := aes.NewCipher(key)

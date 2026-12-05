@@ -300,6 +300,45 @@ func replaceFold(s, old, new string) string {
 	return b.String()
 }
 
+// HasBindingForHost reports whether the agent has any binding for host. Used to
+// decide whether an upstream response must be scanned for an echoed secret.
+func (b *Broker) HasBindingForHost(agent, host string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for i := range b.bindings {
+		bd := &b.bindings[i]
+		if bd.Agent == agent && strings.EqualFold(bd.Host, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResponseTokens returns the placeholders and resolved secrets for the agent's
+// bindings on host, so the proxy can scan an upstream response for an echoed
+// secret or placeholder. A provider failure is returned (fail-closed).
+func (b *Broker) ResponseTokens(ctx context.Context, agent, host string) ([]string, error) {
+	b.mu.RLock()
+	var out []string
+	var ids []string
+	for i := range b.bindings {
+		bd := &b.bindings[i]
+		if bd.Agent == agent && strings.EqualFold(bd.Host, host) {
+			out = append(out, bd.Placeholder)
+			ids = append(ids, bd.SecretID)
+		}
+	}
+	b.mu.RUnlock()
+	for _, id := range ids {
+		sec, err := b.provider.Get(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("broker: secret %q: %w", id, err)
+		}
+		out = append(out, sec)
+	}
+	return out, nil
+}
+
 // Bindings returns a copy of the active bindings (no secrets).
 func (b *Broker) Bindings() []Binding {
 	b.mu.RLock()
