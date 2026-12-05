@@ -322,6 +322,7 @@ func (c *Cache) publishClientCert(dir, agent string, force bool) (certPath, keyP
 	}
 	certPath = filepath.Join(sub, "cert.pem")
 	keyPath = filepath.Join(sub, "key.pem")
+	clientPath := filepath.Join(sub, "client.pem")
 
 	key, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
 	if !ok {
@@ -342,6 +343,15 @@ func (c *Cache) publishClientCert(dir, agent string, force bool) (certPath, keyP
 		return "", "", err
 	}
 	if err := writeFileAtomic(keyPath, keyPEM, 0o640); err != nil {
+		return "", "", err
+	}
+	// Combined cert+key in one PEM (certificate first), for tools that take a
+	// single client-certificate file (e.g. pip --client-cert). Same 0640 and
+	// atomic write as the separate key file.
+	clientPEM := make([]byte, 0, len(certPEM)+len(keyPEM))
+	clientPEM = append(clientPEM, certPEM...)
+	clientPEM = append(clientPEM, keyPEM...)
+	if err := writeFileAtomic(clientPath, clientPEM, 0o640); err != nil {
 		return "", "", err
 	}
 	return certPath, keyPath, nil
