@@ -381,12 +381,16 @@ jobs:
           # localhost by default, so without --noproxy '' a direct connection
           # (rc 6/7) would look like a pass. resolvePinned must answer 403.
           for h in 127.0.0.1 169.254.169.254; do
+            set +e
             out="$(docker compose exec -T sandbox egress-curl -sS --noproxy '' \
               -o /dev/null -w '%{http_code}' "https://$h/" 2>&1)"
             rc=$?
+            set -e
             echo "$h -> rc=$rc out=$out"
-            [ "$rc" -eq 0 ] || { echo "::error::proxy not reached for $h (resolvePinned bypassed?)"; exit 1; }
-            [ "$out" = 403 ] || { echo "::error::$h did not return 403 (SSRF guard)"; exit 1; }
+            # A 403 at CONNECT makes curl exit non-zero (56) and print 403.
+            # A direct connection (proxy not reached) exits 6/7 with 000.
+            [ "$rc" -ne 0 ] || { echo "::error::$h was not refused (SSRF guard)"; exit 1; }
+            grep -q '403' <<<"$out" || { echo "::error::$h did not return 403 (proxy not reached?)"; exit 1; }
           done
           echo "resolvePinned refuses literals via the proxy (403)"
 
