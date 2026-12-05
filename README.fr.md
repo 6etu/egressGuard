@@ -57,7 +57,7 @@ Avec `mtls.required` activé, tout outil qui appelle le proxy doit présenter le
 
 Ces recettes sont de la documentation ; seul le chemin `curl` (`egress-curl`) est exercé par le job Compose de la CI.
 
-## Notes de durcissement (v0.6)
+## Notes de durcissement (v0.5)
 - **Token admin de la démo public** : `deploy/compose/config.json` fixe `admin_token` à une valeur de démo. En production, définir un vrai token à haute entropie hors du versionnement.
 - **Faux positifs du scan d'écho** : sur un hôte lié, une réponse contenant légitimement la chaîne placeholder est bloquée fail-closed. Intentionnel (fail-closed), pas une fuite.
 - **Normalisation d'hôte** : `example.com.`, `EXAMPLE.COM` et `user@example.com` désignent le même hôte autorisé ; la policy s'applique à l'hôte normalisé.

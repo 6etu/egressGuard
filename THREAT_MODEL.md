@@ -1,4 +1,4 @@
-# Threat Model — EgressGuard v0.4
+# Threat Model — EgressGuard v0.5
 
 ## Who is the attacker
 Code running inside the sandbox: an AI agent, an MCP server, or untrusted
@@ -92,7 +92,7 @@ both at once — do it during a maintenance window.
 - `data/` (vault, master key, CA key) is never committed and excluded from
   the build context.
 
-## v0.6 hardening notes
+## v0.5 hardening notes
 - **Admin token**: the demo config commits a demo `admin_token`; production must set a real, high-entropy secret outside version control.
 - **Echo scan false positive**: on a bound host, a response that legitimately contains the placeholder string is blocked fail-closed (by design, not a leak).
 - **Host normalization**: a trailing dot, uppercase and `user@` userinfo all normalize to the same allowed host; the policy is applied to the normalized host.

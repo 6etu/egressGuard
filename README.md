@@ -57,7 +57,7 @@ With `mtls.required` on, every tool that calls the proxy must present the agent'
 
 These recipes are documentation; only the `curl` path (`egress-curl`) is exercised by the Compose CI job.
 
-## Hardening notes (v0.6)
+## Hardening notes (v0.5)
 - **Admin token in the demo is public**: `deploy/compose/config.json` sets `admin_token` to a demo value. In production set a real, high-entropy token outside version control.
 - **Echo scan false positives**: on a host with a binding, a response that legitimately contains the placeholder string is blocked fail-closed. Intentional (fail-closed), not a leak.
 - **Host normalization**: `example.com.`, `EXAMPLE.COM` and `user@example.com` all resolve to the same allowed host; the policy is applied to the normalized host.
