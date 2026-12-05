@@ -27,7 +27,7 @@ docker compose exec -T sandbox egress-curl -sS -o /dev/null -w '%{http_code}\n' 
 echo
 
 echo "--- Proof of substitution: CSV rows with binding=gh ---"
-curl -s http://127.0.0.1:9090/export.csv | grep -E 'gh'
+curl -s -H "Authorization: Bearer egtok_admin_demo" http://127.0.0.1:9090/export.csv | grep -E 'gh'
 echo
 
 echo "--- Dashboard: open http://127.0.0.1:9090 in a browser ---"

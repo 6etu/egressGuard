@@ -28,7 +28,9 @@ jobs:
       - name: run image
         run: |
           docker run --rm -d --name egressguard -p 8080:8080 -p 9090:9090 \
-            -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci \
+            -v "$PWD/configs:/etc/egressguard:ro" \
+            -e EGRESS_INSECURE_ALLOW_OPEN_ADMIN=true -e EGRESS_MTLS_INSECURE_ALLOW_DISABLED=true \
+            egressguard:ci \
             -config /etc/egressguard/config.json -admin-addr 0.0.0.0:9090 -ca-file /data/ca.pem
           curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:9090/healthz
           docker logs egressguard
@@ -40,7 +42,9 @@ jobs:
           docker run -d --name egressguard-hard --read-only --cap-drop ALL \
             --tmpfs /data:rw,noexec,nosuid,size=64m,uid=65532,gid=65532,mode=0700 \
             -p 8081:8080 -p 9091:9090 \
-            -v "$PWD/configs:/etc/egressguard:ro" egressguard:ci \
+            -v "$PWD/configs:/etc/egressguard:ro" \
+            -e EGRESS_INSECURE_ALLOW_OPEN_ADMIN=true -e EGRESS_MTLS_INSECURE_ALLOW_DISABLED=true \
+            egressguard:ci \
             -config /etc/egressguard/config.json -admin-addr 0.0.0.0:9090 -ca-file /data/ca.pem
           sleep 3
           echo "--- state ---"
@@ -233,7 +237,7 @@ jobs:
           # the proxy logs after writing the response, so curl can return
           # before the audit ring is updated.
           for i in $(seq 1 20); do
-            curl --noproxy '*' -fsS http://127.0.0.1:9090/export.csv -o /tmp/egressguard.csv
+            curl --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" http://127.0.0.1:9090/export.csv -o /tmp/egressguard.csv
             if grep -q 'deny_no_rule' /tmp/egressguard.csv \
               && grep -q 'deny_placeholder' /tmp/egressguard.csv \
               && grep -q '401' /tmp/egressguard.csv; then
@@ -326,6 +330,48 @@ jobs:
           docker run --rm -v egressguard_egress-audit:/audit:ro alpine:3.20 \
             cat /audit/audit.jsonl | grep -q 'deny_no_rule'
           echo "persistent audit retains deny_no_rule across restart"
+
+      - name: verify no dns/udp egress from sandbox
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+
+          # Baseline: a container on the proxy's outbound network is the
+          # comparison. If the runner itself has no UDP egress, the sandbox
+          # assertion is inconclusive, so warn loudly (do not pass silently).
+          outbound_ok=1
+          if docker run --rm --network egressguard_outbound alpine:3.20 \
+               sh -c 'nslookup example.com 1.1.1.1 >/dev/null 2>&1'; then
+            echo "outbound: UDP/53 to 1.1.1.1 reachable (baseline good)"
+          else
+            echo "::warning:: runner has no UDP/53 egress to 1.1.1.1; sandbox comparison is inconclusive"
+            outbound_ok=0
+          fi
+
+          # The sandbox must NOT resolve via an external resolver (UDP/53) and
+          # must NOT send UDP to 8.8.8.8:443 (QUIC). On an internal network with
+          # no default route these fail with 'network unreachable'/timeout.
+          set +e
+          docker compose exec -T sandbox sh -c 'nslookup example.com 1.1.1.1 >/dev/null 2>&1'
+          rc_dns=$?
+          docker compose exec -T sandbox sh -c 'echo -n | nc -u -w1 8.8.8.8 443 >/dev/null 2>&1'
+          rc_udp=$?
+          set -e
+          echo "sandbox nslookup 1.1.1.1 rc=$rc_dns ; sandbox nc -u 8.8.8.8:443 rc=$rc_udp (outbound_ok=$outbound_ok)"
+          [ "$rc_dns" -ne 0 ] || { echo "::error::sandbox resolved via 1.1.1.1 (UDP/53 egress)"; exit 1; }
+          [ "$rc_udp" -ne 0 ] || { echo "::error::sandbox sent UDP to 8.8.8.8:443"; exit 1; }
+          echo "sandbox has no DNS/UDP egress (baseline outbound_ok=$outbound_ok)"
+
+      - name: no insecure hatches committed
+        run: |
+          set -euo pipefail
+          if grep -R "EGRESS_INSECURE_ALLOW_OPEN_ADMIN\|EGRESS_MTLS_INSECURE_ALLOW_DISABLED" docker-compose.yml deploy/compose; then
+            echo "::error::insecure hatch committed in compose"; exit 1
+          fi
+          if grep -R "insecure_allow_open_admin\|insecure_allow_disabled" deploy/compose; then
+            echo "::error::insecure hatch committed in demo config"; exit 1
+          fi
+          echo "no insecure hatches committed"
 
       - name: compose diagnostics
         if: failure() || cancelled()

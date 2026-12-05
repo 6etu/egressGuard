@@ -44,6 +44,16 @@ func main() {
 	if *caFile != "" {
 		cfg.CAFile = *caFile
 	}
+	// Insecure escape hatches are env-only (never in the config file). Using one
+	// is itself a fail-closed event, so log it loudly.
+	if os.Getenv("EGRESS_INSECURE_ALLOW_OPEN_ADMIN") == "true" {
+		cfg.InsecureAllowOpenAdmin = true
+		log.Printf("egressguard: fail_closed: insecure_allow_open_admin enabled via env (open admin API allowed)")
+	}
+	if os.Getenv("EGRESS_MTLS_INSECURE_ALLOW_DISABLED") == "true" {
+		cfg.MTLS.InsecureAllowDisabled = true
+		log.Printf("egressguard: fail_closed: mtls.insecure_allow_disabled enabled via env (disabled mTLS allowed)")
+	}
 	// Refuse to start on an open admin or disabled mTLS on a non-loopback bind,
 	// unless the explicit escape hatch is set (fail-closed at boot).
 	if err := cfg.ValidateStartup(); err != nil {

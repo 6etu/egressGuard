@@ -1,16 +1,12 @@
 {
   "listen_addr": ":8080",
   "admin_addr": "127.0.0.1:9090",
-  "insecure_allow_open_admin": true,
   "ca_file": "data/ca.pem",
   "allowed_connect_ports": [443],
   "max_body_bytes": 8388608,
   "upstream_timeout_seconds": 30,
   "allow_private_networks": false,
   "upstream_insecure_skip_verify": false,
-  "mtls": {
-    "insecure_allow_disabled": true
-  },
   "policy": {
     "agents": [
       {
