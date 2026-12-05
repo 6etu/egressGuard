@@ -1,6 +1,7 @@
 {
   "listen_addr": "172.30.98.10:8080",
   "admin_addr": "172.30.99.10:9090",
+  "insecure_allow_open_admin": true,
   "ca_file": "/ca/ca.pem",
   "allowed_connect_ports": [443],
   "max_body_bytes": 8388608,

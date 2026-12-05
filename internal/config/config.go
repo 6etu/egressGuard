@@ -23,6 +23,7 @@ type Config struct {
 	ListenAddr                 string             `json:"listen_addr"`
 	AdminAddr                  string             `json:"admin_addr"`
 	AdminToken                 string             `json:"admin_token"`
+	InsecureAllowOpenAdmin     bool               `json:"insecure_allow_open_admin"`
 	CAFile                     string             `json:"ca_file"`
 	AllowedConnectPorts        []int              `json:"allowed_connect_ports"`
 	MaxBodyBytes               int64              `json:"max_body_bytes"`
@@ -43,7 +44,8 @@ type Config struct {
 // the spoofable X-EgressGuard-Agent token: a stolen token is useless without
 // the private key that never leaves the sandbox volume.
 type MTLSConfig struct {
-	Required bool `json:"required"`
+	Required              bool `json:"required"`
+	InsecureAllowDisabled bool `json:"insecure_allow_disabled"`
 }
 
 // BrokerConfig holds the credential brokering settings. Secrets live in the
@@ -116,6 +118,21 @@ func (c *Config) Validate() error {
 		if err := broker.ValidateBindings(c.Broker.Bindings); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ValidateStartup enforces the boot-time refusals that depend on the effective
+// (post-override) listen/admin addresses. It is separate from Validate because
+// the CLI can override admin_addr and ca_file after the file is loaded, so the
+// file-level Validate cannot see the final values. Each refusal names the exact
+// config key that re-enables the old behaviour.
+func (c *Config) ValidateStartup() error {
+	if c.AdminToken == "" && !isLoopbackBind(c.AdminAddr) && !c.InsecureAllowOpenAdmin {
+		return fmt.Errorf("admin_token is empty and admin_addr %q is not loopback: set admin_token, or set insecure_allow_open_admin: true to allow an open admin API", c.AdminAddr)
+	}
+	if !c.MTLS.Required && !isLoopbackBind(c.ListenAddr) && !c.MTLS.InsecureAllowDisabled {
+		return fmt.Errorf("mtls.required is false and listen_addr %q is not loopback: set mtls.required: true, or set mtls.insecure_allow_disabled: true to allow it", c.ListenAddr)
 	}
 	return nil
 }
