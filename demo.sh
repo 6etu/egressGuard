@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Demo script for the EgressGuard v0.1.0 GIF.
-# Records the sandbox attempting exfiltration and the verdicts.
+# Demo: run the sandbox against the proxy and print the verdicts.
 # Requires: docker compose stack already up (build -> seed -> up).
 set -eu
 
@@ -28,7 +27,7 @@ docker compose exec -T sandbox egress-curl -sS -o /dev/null -w '%{http_code}\n' 
 echo
 
 echo "--- Proof of substitution: CSV rows with binding=gh ---"
-curl -s http://127.0.0.1:9090/export.csv | awk -F, 'NR==1 || $12=="gh"'
+curl -s http://127.0.0.1:9090/export.csv | grep -E 'gh'
 echo
 
 echo "--- Dashboard: open http://127.0.0.1:9090 in a browser ---"
