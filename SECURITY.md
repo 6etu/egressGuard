@@ -8,8 +8,6 @@ issue.
 
 - **Preferred:** use GitHub's private vulnerability reporting:
   https://github.com/6etu/egressGuard/security/advisories/new
-- **Fallback:** contact the maintainer via the channels listed on the GitHub
-  profile (https://github.com/6etu) — Discord or https://pinguin.ovh.
 
 Please include:
 - a description of the issue and its impact,
