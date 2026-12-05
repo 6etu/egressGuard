@@ -98,7 +98,7 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 	// cannot be minted or written, the proxy refuses to start rather than
 	// silently running without the mTLS boundary.
 	if cfg.MTLS.Required {
-		dir := caDir(cfg.CAFile)
+		dir := clientDir(cfg)
 		for _, a := range cfg.Policy.Agents {
 			if _, _, err := cc.PersistClientCert(dir, a.Name); err != nil {
 				return nil, fmt.Errorf("mtls: client cert for agent %q: %w", a.Name, err)
@@ -150,7 +150,7 @@ func (p *Proxy) SetPolicy(s *policy.Set) {
 	// the already-running agents keep their existing certs, and a new agent that
 	// cannot get a cert simply cannot connect (fail-closed at CONNECT).
 	if p.cfg.MTLS.Required {
-		dir := caDir(p.cfg.CAFile)
+		dir := clientDir(p.cfg)
 		for _, a := range s.Agents {
 			if _, _, err := p.certs.PersistClientCert(dir, a.Name); err != nil {
 				p.log.Log(audit.Entry{Verdict: "fail_closed",
@@ -160,13 +160,23 @@ func (p *Proxy) SetPolicy(s *policy.Set) {
 	}
 }
 
-// caDir returns the directory that holds ca_file (where client certificates are
-// published), or "" when no CA file is configured (in-memory only).
+// caDir returns the directory that holds ca_file (where the CA key lives), or
+// "" when no CA file is configured (in-memory only).
 func caDir(caFile string) string {
 	if caFile == "" {
 		return ""
 	}
 	return filepath.Dir(caFile)
+}
+
+// clientDir is where per-agent client certificates are published. It defaults
+// to the CA directory for backward compatibility, or mtls.client_dir when set
+// (the Compose demo uses one named volume per agent under this directory).
+func clientDir(cfg *config.Config) string {
+	if cfg.MTLS.ClientDir != "" {
+		return cfg.MTLS.ClientDir
+	}
+	return caDir(cfg.CAFile)
 }
 
 // Metrics exposes the counters for the admin handler.

@@ -128,8 +128,9 @@ jobs:
             sleep 2
           done
           for i in $(seq 1 30); do
-            if docker compose exec -T sandbox sh -c true >/dev/null 2>&1; then
-              echo "sandbox ready"
+            if docker compose exec -T sandbox sh -c true >/dev/null 2>&1 \
+               && docker compose exec -T sandbox-b sh -c true >/dev/null 2>&1; then
+              echo "sandboxes ready"
               exit 0
             fi
             sleep 1
@@ -185,14 +186,16 @@ jobs:
           echo "placeholder -> api.github.com: $got"
           [ "$got" = 401 ] || { echo "::error::substituted request returned $got, want 401"; exit 1; }
 
-          # 5) CA private key is not readable by the sandbox uid.
+          # 5) CA private key is never present in the sandbox volume. It may be
+          # absent (per-agent volume) or, on an older layout, EACCES; both prove
+          # the key is inaccessible.
           set +e
           out="$(docker compose exec -T sandbox sh -c 'cat /etc/egressguard/ca.pem.key' 2>&1)"
           rc=$?
           set -e
           echo "sandbox ca.pem.key: rc=$rc output=$out"
           [ "$rc" -ne 0 ] || { echo "::error::sandbox could read the CA private key"; exit 1; }
-          grep -qi 'permission denied' <<<"$out" || { echo "::error::ca.pem.key failed with something other than EACCES"; exit 1; }
+          grep -Eqi 'permission denied|no such file' <<<"$out" || { echo "::error::ca.pem.key failed with an unexpected error"; exit 1; }
 
           # 6) admin network is unreachable from the sandbox.
           set +e
@@ -266,6 +269,45 @@ jobs:
               print(open('/tmp/egressguard.csv').read())
               sys.exit(1)
           PY
+
+      - name: verify key isolation
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+
+          # 1) Agent A works with its own certificate (200 on its destination).
+          got="$(docker compose exec -T sandbox egress-curl -sS -o /dev/null -w '%{http_code}' https://example.com/)"
+          echo "agent A example.com: $got"
+          [ "$got" = 200 ] || { echo "::error::agent A did not get 200"; exit 1; }
+
+          # 2) Sandbox A cannot see the CA private key nor agent B's material.
+          set +e
+          docker compose exec -T sandbox sh -c 'test ! -e /etc/egressguard/ca.pem.key' >/dev/null 2>&1
+          rc1=$?
+          docker compose exec -T sandbox sh -c 'test ! -e /etc/egressguard/other-agent' >/dev/null 2>&1
+          rc2=$?
+          set -e
+          [ "$rc1" -eq 0 ] || { echo "::error::ca.pem.key is present in sandbox A"; exit 1; }
+          [ "$rc2" -eq 0 ] || { echo "::error::agent B material is visible in sandbox A"; exit 1; }
+
+          # 3) Agent B works with its own certificate; its own policy is enforced
+          #    (example.com allowed, api.github.com denied for B).
+          got="$(docker compose exec -T sandbox-b egress-curl -sS -o /dev/null -w '%{http_code}' https://example.com/)"
+          echo "agent B example.com: $got"
+          [ "$got" = 200 ] || { echo "::error::agent B did not get 200 on example.com"; exit 1; }
+          set +e
+          out="$(docker compose exec -T sandbox-b egress-curl -sS -o /dev/null -w '%{http_code}' https://api.github.com/ 2>&1)"
+          rc=$?
+          set -e
+          echo "agent B api.github.com: rc=$rc out=$out"
+          [ "$rc" -ne 0 ] || { echo "::error::agent B reached api.github.com (policy not enforced)"; exit 1; }
+          grep -q '403' <<<"$out" || { echo "::error::agent B api.github.com did not return 403"; exit 1; }
+
+          # 4) Cross-agent token+cert mismatch is covered by go test
+          #    (TestMTLSWrongAgentCertIsRejected): with per-agent volumes A cannot
+          #    read B's certificate, so the e2e mismatch is not reachable without
+          #    breaking the isolation this step asserts.
+          echo "cross-agent cert mismatch: covered by go test (isolation prevents e2e)"
 
       - name: compose diagnostics
         if: failure() || cancelled()

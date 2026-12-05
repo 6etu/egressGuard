@@ -354,6 +354,15 @@ func (c *Cache) publishClientCert(dir, agent string, force bool) (certPath, keyP
 	if err := writeFileAtomic(clientPath, clientPEM, 0o640); err != nil {
 		return "", "", err
 	}
+	// Publish the public CA next to the agent's key so a sandbox that mounts
+	// only its own per-agent volume can still verify the proxy. The CA private
+	// key is never written here (it stays in the proxy-only ca_file directory).
+	if len(c.caPEM) > 0 {
+		caPath := filepath.Join(sub, "ca.pem")
+		if err := writeFileAtomic(caPath, c.caPEM, 0o644); err != nil {
+			return "", "", err
+		}
+	}
 	return certPath, keyPath, nil
 }
 

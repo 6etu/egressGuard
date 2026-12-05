@@ -46,7 +46,7 @@ Niveau de preuve section 2 : chaque puce est étiquetée ci-dessus ; le reste es
 
 ## Outils clients (mTLS)
 
-Avec `mtls.required` activé, tout outil qui appelle le proxy doit présenter le certificat client de l'agent. Le proxy publie, par agent sous `<client_dir>/<agent>/` : `cert.pem` (0644), `key.pem` (0640) et `client.pem` (certificat + clé dans un seul fichier, 0640). Dans la démo Compose, les variables d'environnement sont `EGRESS_CLIENT_CERT` et `EGRESS_CLIENT_KEY` (toutes deux sous `/etc/egressguard/<agent>/`).
+Avec `mtls.required` activé, tout outil qui appelle le proxy doit présenter le certificat client de l'agent. Le proxy publie, par agent sous `<client_dir>/<agent>/` : `cert.pem` (0644), `key.pem` (0640) et `client.pem` (certificat + clé dans un seul fichier, 0640). Dans la démo Compose, chaque sandbox ne monte que son propre volume par agent sur `/etc/egressguard` ; les variables d'environnement sont donc `EGRESS_CLIENT_CERT` et `EGRESS_CLIENT_KEY` (toutes deux sous `/etc/egressguard/`).
 
 - **curl** — `egress-curl` passe déjà `--cert "$EGRESS_CLIENT_CERT" --key "$EGRESS_CLIENT_KEY"`.
 - **git** — `git -c http.sslCert="$EGRESS_CLIENT_CERT" -c http.sslKey="$EGRESS_CLIENT_KEY" …`, ou exporter `GIT_SSL_CERT` / `GIT_SSL_KEY`.

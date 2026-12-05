@@ -9,7 +9,8 @@
   "allow_private_networks": false,
   "upstream_insecure_skip_verify": false,
   "mtls": {
-    "required": true
+    "required": true,
+    "client_dir": "/certs"
   },
   "detect": {
     "burst_window": "60s",
@@ -44,6 +45,17 @@
             "domains": ["api.github.com", "example.com"],
             "ports": [443],
             "methods": ["GET", "POST"]
+          }
+        ]
+      },
+      {
+        "name": "other-agent",
+        "token": "egtok_other_2b8d1",
+        "rules": [
+          {
+            "domains": ["example.com"],
+            "ports": [443],
+            "methods": ["GET"]
           }
         ]
       }

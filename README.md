@@ -46,7 +46,7 @@ Proof level section 2: each bullet is labelled above; the rest is code review �
 
 ## Client tooling (mTLS)
 
-With `mtls.required` on, every tool that calls the proxy must present the agent's client certificate. The proxy publishes, per agent under `<client_dir>/<agent>/`: `cert.pem` (0644), `key.pem` (0640) and `client.pem` (certificate + key in one file, 0640). In the Compose demo the env vars are `EGRESS_CLIENT_CERT` and `EGRESS_CLIENT_KEY` (both under `/etc/egressguard/<agent>/`).
+With `mtls.required` on, every tool that calls the proxy must present the agent's client certificate. The proxy publishes, per agent under `<client_dir>/<agent>/`: `cert.pem` (0644), `key.pem` (0640) and `client.pem` (certificate + key in one file, 0640). In the Compose demo each sandbox mounts only its own per-agent volume at `/etc/egressguard`, so the env vars are `EGRESS_CLIENT_CERT` and `EGRESS_CLIENT_KEY` (both under `/etc/egressguard/`).
 
 - **curl** — `egress-curl` already passes `--cert "$EGRESS_CLIENT_CERT" --key "$EGRESS_CLIENT_KEY"`.
 - **git** — `git -c http.sslCert="$EGRESS_CLIENT_CERT" -c http.sslKey="$EGRESS_CLIENT_KEY" …`, or export `GIT_SSL_CERT` / `GIT_SSL_KEY`.

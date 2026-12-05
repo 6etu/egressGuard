@@ -44,8 +44,9 @@ type Config struct {
 // the spoofable X-EgressGuard-Agent token: a stolen token is useless without
 // the private key that never leaves the sandbox volume.
 type MTLSConfig struct {
-	Required              bool `json:"required"`
-	InsecureAllowDisabled bool `json:"insecure_allow_disabled"`
+	Required              bool   `json:"required"`
+	InsecureAllowDisabled bool   `json:"insecure_allow_disabled"`
+	ClientDir             string `json:"client_dir"`
 }
 
 // BrokerConfig holds the credential brokering settings. Secrets live in the

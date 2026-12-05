@@ -33,7 +33,9 @@ services:
     volumes:
       - ./deploy/compose/config.json:/etc/egressguard/config.json:ro
       - egress-data:/data       # vault + master key: never mounted elsewhere
-      - egress-ca:/ca           # CA cert (0644) + key (0600): sandbox mounts ro
+      - egress-ca:/ca           # CA cert (0644) + key (0600): proxy-only, never in a sandbox
+      - certs-demo-agent:/certs/demo-agent     # per-agent client certs (rw, proxy only)
+      - certs-other-agent:/certs/other-agent   # per-agent client certs (rw, proxy only)
     networks:
       egress:
         ipv4_address: 172.30.98.10
@@ -87,17 +89,46 @@ services:
       # Demo identity, not a credential: it only grants the policy above.
       EGRESS_AGENT_TOKEN: "egtok_demo_7f3c9a"
       # mTLS client identity (minted by the proxy at boot, signed by the CA).
-      # Each agent gets its own sub-directory under the shared CA volume.
-      EGRESS_CLIENT_CERT: /etc/egressguard/demo-agent/cert.pem
-      EGRESS_CLIENT_KEY: /etc/egressguard/demo-agent/key.pem
+      # This sandbox mounts ONLY its own per-agent volume, at /etc/egressguard.
+      EGRESS_CLIENT_CERT: /etc/egressguard/cert.pem
+      EGRESS_CLIENT_KEY: /etc/egressguard/key.pem
     # The client key is written 0640 by the proxy (uid 65532). Grant the
     # sandbox that supplementary group so it can read its own key without
-    # making the key world-readable. The CA private key stays 0600 and is
-    # therefore still unreadable here (asserted by the compose CI job).
+    # making the key world-readable. The CA private key is never in this
+    # volume at all (asserted by the compose CI job).
     group_add:
       - "65532"
     volumes:
-      - egress-ca:/etc/egressguard:ro
+      - certs-demo-agent:/etc/egressguard:ro
+    networks: [egress]
+    depends_on:
+      proxy:
+        condition: service_started
+
+  # Second agent, isolated from the first: it mounts only its own per-agent
+  # volume and has its own policy (example.com allowed, api.github.com denied).
+  sandbox-b:
+    image: egressguard-sandbox:dev
+    build:
+      context: deploy/compose
+      dockerfile: sandbox.Dockerfile
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 128m
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      EGRESS_AGENT_TOKEN: "egtok_other_2b8d1"
+      EGRESS_CLIENT_CERT: /etc/egressguard/cert.pem
+      EGRESS_CLIENT_KEY: /etc/egressguard/key.pem
+    group_add:
+      - "65532"
+    volumes:
+      - certs-other-agent:/etc/egressguard:ro
     networks: [egress]
     depends_on:
       proxy:
@@ -123,3 +154,5 @@ networks:
 volumes:
   egress-data:
   egress-ca:
+  certs-demo-agent:
+  certs-other-agent:
