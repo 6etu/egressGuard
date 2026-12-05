@@ -39,7 +39,7 @@ AI agents (LLMs, MCP servers, untrusted code) run code they do not fully control
 - No audit persistence (in-memory: 500 requests / 200 alerts).
 - No OIDC/STS rotation (master key in a single file).
 - Single-node, no Helm chart.
-- The audit/CSV `path` field contains the request `RequestURI()` (path + query string): a secret passed as a URL parameter by the agent would appear in the logs and CSV.
+- The audit/CSV logs the path only; the query string is never logged (only its SHA-256 in `query_sha256`), so a secret passed as a URL parameter does not appear in the logs or CSV.
 
 Proof level section 2: each bullet is labelled above; the rest is code review — not executed.
 
@@ -215,7 +215,7 @@ Flow: the sandbox only holds `EGRESS_PHC_<id>` placeholders (mandatory prefix). 
 
 Limit: the body is buffered (readBody) only if the broker is active (proxy.go: `if p.broker != nil { readBody; broker.Apply }`).
 
-Never logged: neither the secret value nor the placeholder value. Entries carry `"binding":"gh","placeholder":true` and `req_sha256`. The audit/CSV `path` field contains `req.URL.RequestURI()` (path + query string): a secret passed as a URL parameter by the agent would therefore appear in the logs/CSV.
+Never logged: neither the secret value nor the placeholder value. Entries carry `"binding":"gh","placeholder":true` and `req_sha256`. The audit/CSV `path` field is the path only; the query string is never logged (only its SHA-256 in `query_sha256`), so a secret passed as a URL parameter does not reach the logs/CSV.
 
 ```json
 { "id": "gh", "agent": "demo-agent", "host": "api.github.com", "path": "/",
@@ -242,7 +242,7 @@ Endpoints:
 - `POST /admin/policy` — applies a JSON document (max 1 MiB); invalid → `400` + `egressguard_policy_stale++`
 - `GET /` — embedded dashboard
 - `GET /requests.json` — 500 requests + 200 alerts max, filters `?agent=&verdict=`
-- `GET /export.csv`, `GET /export.json` — filters; CSV columns: `ts, agent, method, host, port, path, req_bytes, resp_bytes, status, verdict, rule, binding, placeholder, req_sha256, duration_ms, err` (`path` = `RequestURI()`, path + query)
+- `GET /export.csv`, `GET /export.json` — filters; CSV columns: `ts, agent, method, host, port, path, query_sha256, req_bytes, resp_bytes, status, verdict, rule, binding, placeholder, req_sha256, duration_ms, err` (`path` = path only; the query string is never logged, only its SHA-256 in `query_sha256`)
 
 Proof level: foreign Host → 400 and foreign Origin → 403 PROVEN BY CI (compose job); CSV export consistent with verdicts PROVEN BY CI; the rest COVERED BY `go test`.
 
@@ -272,7 +272,7 @@ Reproduction: follow the Quickstart (build → seed → up, then the scenarios);
 - No response redaction (only the request body is buffered if the broker is active).
 - In-memory audit (500 requests / 200 alerts).
 - HTTP/1.1 only; single-node; Compose >= 2.33.
-- The audit/CSV `path` field contains the request `RequestURI()` (path + query string): a secret passed as a URL parameter by the agent would appear in the logs and CSV.
+- The audit/CSV logs the path only; the query string is never logged (only its SHA-256 in `query_sha256`), so a secret passed as a URL parameter does not appear in the logs or CSV.
 - The demo's 401 is verified in the audit (binding=gh, placeholder=true).
 - The CI 200 test targets example.com because api.github.com is rate-limited on shared runner IPs (GitHub is still used for the substitution's 401).
 

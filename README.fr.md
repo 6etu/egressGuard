@@ -39,7 +39,7 @@ Les agents IA (LLM, MCP, code non fiable) exécutent du code qu'ils ne contrôle
 - Pas de persistance d'audit (mémoire : 500 requêtes / 200 alertes).
 - Pas de rotation OIDC/STS (clé maître dans un fichier seulement).
 - Single-node, pas de Helm chart.
-- Le champ `path` de l'audit/CSV contient la requête `RequestURI()` (chemin + query string) : un secret passé en paramètre d'URL par l'agent apparaîtrait dans les logs et le CSV.
+- Le champ `path` de l'audit/CSV ne contient que le chemin ; la query string n'est jamais journalisée (seul son SHA-256 dans `query_sha256`), donc un secret passé en paramètre d'URL n'apparaît pas dans les logs ni le CSV.
 
 Niveau de preuve section 2 : chaque puce est étiquetée ci-dessus ; le reste est de la revue de code — non exécuté.
 
@@ -215,7 +215,7 @@ Flux : le sandbox n'a que des placeholders `EGRESS_PHC_<id>` (préfixe obligatoi
 
 Limite : le corps n'est bufferisé (readBody) que si le broker est actif (proxy.go : `if p.broker != nil { readBody; broker.Apply }`).
 
-Ne jamais journalisé : ni la valeur du secret, ni la valeur du placeholder. Les entrées portent `"binding":"gh","placeholder":true` et `req_sha256`. Le champ `path` de l'audit/CSV contient `req.URL.RequestURI()` (chemin + query string) : un secret passé en paramètre d'URL par l'agent apparaîtrait donc dans les logs/CSV.
+Ne jamais journalisé : ni la valeur du secret, ni la valeur du placeholder. Les entrées portent `"binding":"gh","placeholder":true` et `req_sha256`. Le champ `path` de l'audit/CSV ne contient que le chemin ; la query string n'est jamais journalisée (seul son SHA-256 dans `query_sha256`), donc un secret passé en paramètre d'URL ne remonte pas dans les logs/CSV.
 
 ```json
 { "id": "gh", "agent": "demo-agent", "host": "api.github.com", "path": "/",
@@ -242,7 +242,7 @@ Endpoints :
 - `POST /admin/policy` — applique un document JSON (max 1 MiB) ; invalide → `400` + `egressguard_policy_stale++`
 - `GET /` — dashboard embarqué
 - `GET /requests.json` — 500 requêtes + 200 alertes max, filtres `?agent=&verdict=`
-- `GET /export.csv`, `GET /export.json` — filtres ; colonnes CSV : `ts, agent, method, host, port, path, req_bytes, resp_bytes, status, verdict, rule, binding, placeholder, req_sha256, duration_ms, err` (`path` = `RequestURI()`, chemin + query)
+- `GET /export.csv`, `GET /export.json` — filtres ; colonnes CSV : `ts, agent, method, host, port, path, query_sha256, req_bytes, resp_bytes, status, verdict, rule, binding, placeholder, req_sha256, duration_ms, err` (`path` = chemin seul ; la query string n'est jamais journalisée, seulement son SHA-256 dans `query_sha256`)
 
 Niveau de preuve : Host étranger → 400 et Origin étranger → 403 PROUVÉS PAR LA CI (job `compose`) ; export CSV cohérent avec les verdicts PROUVÉ PAR LA CI ; le reste COUVERT PAR `go test`.
 
@@ -272,7 +272,7 @@ Reproduction : suivre le Quickstart (build → seed → up, puis les scénarios)
 - Pas de redaction de réponse (seul le corps de requête est bufferisé si le broker est actif).
 - Audit en mémoire (500 requêtes / 200 alertes).
 - HTTP/1.1 only ; single-node ; Compose >= 2.33.
-- Le champ `path` de l'audit/CSV contient la requête `RequestURI()` (chemin + query string) : un secret passé en paramètre d'URL par l'agent apparaîtrait dans les logs et le CSV.
+- Le champ `path` de l'audit/CSV ne contient que le chemin ; la query string n'est jamais journalisée (seul son SHA-256 dans `query_sha256`), donc un secret passé en paramètre d'URL n'apparaît pas dans les logs ni le CSV.
 - Le 401 de la démo se vérifie dans l'audit (lien `binding=gh`, `placeholder=true`).
 - Le test 200 de la CI vise example.com car api.github.com est rate-limité sur les IP partagées des runners (GitHub reste utilisé pour le 401 de la substitution).
 

@@ -49,6 +49,17 @@ func main() {
 	if cfg.AllowPrivateNetworks {
 		log.Printf("egressguard: WARNING allow_private_networks is enabled: SSRF guard is OFF (tests only)")
 	}
+	if cfg.AdminToken == "" {
+		host := cfg.AdminAddr
+		if h, _, err := net.SplitHostPort(cfg.AdminAddr); err == nil {
+			host = h
+		}
+		if host != "" && !strings.EqualFold(host, "localhost") {
+			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+				log.Printf("egressguard: WARNING admin_token is empty and admin_addr %s is not loopback: the admin API is open (set admin_token in production)", cfg.AdminAddr)
+			}
+		}
+	}
 
 	p, err := proxy.New(cfg, os.Stdout)
 	if err != nil {

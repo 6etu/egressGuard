@@ -7,8 +7,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -175,8 +177,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Agent:   r.Header.Get(agentHeader),
 		Method:  r.Method,
 		Host:    r.Host,
-		Path:    r.URL.RequestURI(),
-		Verdict: "deny_cleartext",
+		Path:        r.URL.Path,
+		QuerySHA256: querySHA256(r.URL.RawQuery),
+		Verdict:     "deny_cleartext",
 		Err:     "cleartext HTTP refused; use HTTPS via CONNECT",
 	})
 	http.Error(w, "cleartext HTTP is not permitted; use HTTPS through CONNECT", http.StatusBadRequest)
@@ -288,7 +291,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			p.m.Requests.Add(1)
 			p.m.Denied.Add(1)
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-				Path: req.URL.RequestURI(), Verdict: "deny_host_mismatch",
+				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_host_mismatch",
 				Err: "request host differs from CONNECT host", DurationMS: time.Since(reqStart).Milliseconds()})
 			writeRaw(tconn, http.StatusForbidden, "forbidden: host mismatch")
 			return
@@ -302,7 +305,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			p.m.Requests.Add(1)
 			p.m.Denied.Add(1)
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-				Path: req.URL.RequestURI(), Verdict: "deny_no_rule",
+				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_no_rule",
 				Err: "no allow rule matches method/host", DurationMS: time.Since(reqStart).Milliseconds()})
 			writeRaw(tconn, http.StatusForbidden, "forbidden: no matching egress rule")
 			return
@@ -324,7 +327,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 				p.m.Requests.Add(1)
 				p.m.FailClosed.Add(1)
 				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-					Path: req.URL.RequestURI(), Verdict: "fail_closed", Err: err.Error()})
+					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
 				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 				return
 			}
@@ -334,7 +337,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 				p.m.Requests.Add(1)
 				p.m.FailClosed.Add(1)
 				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-					Path: req.URL.RequestURI(), Verdict: "fail_closed", Err: err.Error()})
+					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
 				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 				return
 			}
@@ -342,7 +345,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 				p.m.Requests.Add(1)
 				p.m.Denied.Add(1)
 				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-					Path: req.URL.RequestURI(), Verdict: "deny_placeholder", Binding: outcome.BindingID,
+					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_placeholder", Binding: outcome.BindingID,
 					Placeholder: true, Err: outcome.Reason})
 				writeRaw(tconn, http.StatusForbidden,
 					"forbidden: credential placeholder is not allowed for this destination")
@@ -370,7 +373,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			p.m.Requests.Add(1)
 			p.m.FailClosed.Add(1)
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-				Path: req.URL.RequestURI(), Verdict: "fail_closed", Err: err.Error()})
+				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
 			writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 			return
 		}
@@ -389,7 +392,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			p.m.Requests.Add(1)
 			p.m.FailClosed.Add(1)
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-				Path: req.URL.RequestURI(), ReqBytes: body.N, ReqSHA256: body.Sum(),
+				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), ReqBytes: body.N, ReqSHA256: body.Sum(),
 				Verdict: "fail_closed", Err: err.Error(), DurationMS: time.Since(reqStart).Milliseconds()})
 			writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 			return
@@ -412,7 +415,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		p.m.Allowed.Add(1)
 		p.log.Log(audit.Entry{
 			Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-			Path: req.URL.RequestURI(), ReqBytes: body.N, RespBytes: rbody.N,
+			Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), ReqBytes: body.N, RespBytes: rbody.N,
 			Status: resp.StatusCode, Verdict: "allow", Rule: rule.String(),
 			Binding: outcome.BindingID, Placeholder: outcome.Found,
 			ReqSHA256: body.Sum(), DurationMS: time.Since(reqStart).Milliseconds(),
@@ -424,6 +427,17 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// querySHA256 hashes the raw query string so a secret passed as a URL
+// parameter never reaches the audit log or the CSV export in cleartext.
+// Returns "" when there is no query.
+func querySHA256(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 func (p *Proxy) denyConnect(w http.ResponseWriter, r *http.Request, host string, port int,

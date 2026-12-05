@@ -23,6 +23,7 @@ type Entry struct {
 	Host        string `json:"host,omitempty"`
 	Port        int    `json:"port,omitempty"`
 	Path        string `json:"path,omitempty"`
+	QuerySHA256 string `json:"query_sha256,omitempty"`
 	ReqBytes    int64  `json:"req_bytes,omitempty"`
 	RespBytes   int64  `json:"resp_bytes,omitempty"`
 	Status      int    `json:"status,omitempty"`

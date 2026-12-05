@@ -56,13 +56,13 @@ func dashboardHandler(p *proxy.Proxy) http.Handler {
 		w.Header().Set("Content-Disposition", `attachment; filename="egressguard.csv"`)
 		cw := csv.NewWriter(w)
 		_ = cw.Write([]string{
-			"ts", "agent", "method", "host", "port", "path",
+			"ts", "agent", "method", "host", "port", "path", "query_sha256",
 			"req_bytes", "resp_bytes", "status", "verdict", "rule",
 			"binding", "placeholder", "req_sha256", "duration_ms", "err",
 		})
 		for _, e := range filterEntries(p.Recent(), agent, verdict) {
 			_ = cw.Write([]string{
-				e.TS, e.Agent, e.Method, e.Host, strconv.Itoa(e.Port), e.Path,
+				e.TS, e.Agent, e.Method, e.Host, strconv.Itoa(e.Port), e.Path, e.QuerySHA256,
 				strconv.FormatInt(e.ReqBytes, 10), strconv.FormatInt(e.RespBytes, 10),
 				strconv.Itoa(e.Status), e.Verdict, e.Rule,
 				e.Binding, strconv.FormatBool(e.Placeholder), e.ReqSHA256,

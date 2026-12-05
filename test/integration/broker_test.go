@@ -177,6 +177,31 @@ func TestBrokerDeniesPlaceholderOnUnboundDestination(t *testing.T) {
 	}
 }
 
+func TestBrokerQueryStringNotLogged(t *testing.T) {
+	up := echoUpstream(t)
+	u, _ := url.Parse(up.URL)
+	auditBuf := &bytes.Buffer{}
+	srv, pool := brokerProxy(t, mustPort(u), auditBuf)
+
+	const urlSecret = "url-secret-must-not-appear"
+	status, body := connectBody(t, srv, pool, u.Host, "GET",
+		"/allowed?token="+urlSecret,
+		map[string]string{"Authorization": "Bearer " + placeholder}, "")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", status, body)
+	}
+	log := auditBuf.String()
+	if strings.Contains(log, urlSecret) {
+		t.Fatalf("audit log leaked the query-string secret: %s", log)
+	}
+	if !strings.Contains(log, `"query_sha256":"`) {
+		t.Fatalf("audit missing query_sha256: %s", log)
+	}
+	if strings.Contains(log, realSecret) || strings.Contains(log, placeholder) {
+		t.Fatalf("audit leaked credential material: %s", log)
+	}
+}
+
 func TestBrokerDeniesPlaceholderInBodyOnUnboundPath(t *testing.T) {
 	up := echoUpstream(t)
 	u, _ := url.Parse(up.URL)
