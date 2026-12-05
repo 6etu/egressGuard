@@ -1,14 +1,19 @@
-# EgressGuard v0.1.0
+# EgressGuard v0.2.0
 
 Self-hosted, deny-by-default egress proxy for AI agents and MCP servers.
-First public release.
+
+## What's new in v0.2.0
+- **Audit no longer logs the query string**: `path` is the path only; the query is hashed (`query_sha256`) so a secret passed as a URL parameter never reaches the logs or CSV.
+- **Open-admin warning**: the proxy warns at boot when `admin_token` is empty and `admin_addr` is not loopback.
+- **`THREAT_MODEL.md`**: one-page threat model (attacker, promises, non-promises, network assumptions).
+- New test `TestBrokerQueryStringNotLogged` fails if a query-string secret appears in the audit.
 
 ## Included
 - CONNECT + MITM proxy, deny-by-default, per-agent allowlist (exact + wildcard domains, ports, methods).
-- Hot reload (fsnotify 250 ms debounce, SIGHUP, admin API), validate-then-swap, `policy_stale` flag.
-- Anti-SSRF: literal-IP refusal, `resolvePinned` (private/loopback/link-local/CGNAT/mapped-IPv6 filtering), redirects not followed, per-hop policy.
-- Credential brokering: AES-256-GCM, master key file 0600, stdin-only `vault set`, exact-match `EGRESS_PHC_<id>` placeholders, no substitution off-binding.
-- Admin API + embedded dashboard, Host/Origin/token guard, CSV/JSON export.
+- Hot reload (fsnotify, SIGHUP, admin API), validate-then-swap, `policy_stale` flag.
+- Anti-SSRF: literal-IP refusal, `resolvePinned`, redirects not followed, per-hop policy.
+- Credential brokering: AES-256-GCM, master key 0600, stdin-only `vault set`, exact-match `EGRESS_PHC_<id>` placeholders, no substitution off-binding.
+- Admin API + embedded dashboard, Host/Origin/token guard, CSV/JSON export (now with `query_sha256`).
 - Exfiltration heuristics: burst, large_upload, upload_ratio, suspicious_destination.
 - Compose demo stack (3 networks, hardened nonroot containers).
 
@@ -26,11 +31,8 @@ docker compose up -d
 
 Built by GitHub Actions (`CGO_ENABLED=0 -trimpath -ldflags "-s -w"`), reproducible.
 
-## CI proof
-Verified by CI run #13 on commit 6955446 (jobs test, docker, compose — all green).
-
 ## Deliberate limitations
-- No QUIC / HTTP/2 upstream (HTTP/1.1 forced, close_notify always sent).
+- v0.2, not audited, not for production.
 - No response-body DLP, no response redaction.
 - Sandbox token spoofable from the inside (mTLS per sandbox on the backlog).
 - In-memory audit (500 requests / 200 alerts).

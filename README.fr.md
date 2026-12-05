@@ -1,9 +1,10 @@
 # EgressGuard
 
-> **v0.1 — non audité, pas pour la production.** EgressGuard réalise de
+> **v0.2 — non audité, pas pour la production.** EgressGuard réalise de
 > l'interception TLS (une AC MITM maison). Il n'a pas été relu par un tiers.
 > Ne le déployez pas pour protéger de vrais secrets sans un audit de sécurité
-> indépendant.
+> indépendant. Voir `THREAT_MODEL.md` pour les promesses exactes et
+> `SECURITY.md` pour signaler une vulnérabilité.
 
 Proxy de sortie auto-hébergé, deny-by-default, pour agents IA et serveurs MCP.
 CONNECT + MITM, allowlist par agent, rechargement à chaud (SIGHUP + file watch),
@@ -266,7 +267,7 @@ Reproduction : suivre le Quickstart (build → seed → up, puis les scénarios)
 
 ## Limites assumées
 
-- Pas de QUIC / HTTP/2 upstream (upstream forcé en HTTP/1.1, `close_notify` toujours envoyé).
+- Pas de QUIC / HTTP/2 upstream (upstream forcé en HTTP/1.1, `close_notify` toujours envoyé). UDP/443 (QUIC) est bloqué au niveau réseau : le sandbox est sur un réseau `internal: true` sans route par défaut, donc un client qui tente HTTP/3 ne sort jamais.
 - Pas de DLP du corps de réponse.
 - Token sandbox spoofable par code à l'intérieur ; mTLS par sandbox en backlog.
 - Pas de redaction de réponse (seul le corps de requête est bufferisé si le broker est actif).
