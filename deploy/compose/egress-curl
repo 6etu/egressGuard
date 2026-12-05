@@ -1,7 +1,7 @@
 #!/bin/sh
 # Wrapper for the demo sandbox: always send the agent token on CONNECT, present
 # the per-agent client certificate (mutual TLS), and trust only the EgressGuard
-# CA. Any extra arguments are passed to curl.
+# CA. Any extra arguments are passed to curl unchanged.
 #
 # Timeouts are mandatory here: without them a proxy that accepts CONNECT but
 # never answers leaves the caller blocked until the CI job timeout, which turns
@@ -11,18 +11,23 @@ set -eu
 
 : "${EGRESS_AGENT_TOKEN:?egress-curl: EGRESS_AGENT_TOKEN is not set}"
 
-# Build the curl argument list. The client certificate is only added when both
-# env vars are set, so a token-only deployment keeps working (the proxy then
-# runs with mtls.required=false).
-set -- \
-  --connect-timeout 5 \
-  --max-time 20 \
-  --proxy "${HTTPS_PROXY:-http://proxy:8080}" \
-  --cacert "${CURL_CA_BUNDLE:-/etc/egressguard/ca.pem}" \
-  --proxy-header "X-EgressGuard-Agent: ${EGRESS_AGENT_TOKEN}"
+# run_curl keeps the caller's arguments ("$@") intact and prepends the fixed
+# options. The client certificate is only added when both env vars are set, so
+# a token-only deployment keeps working (the proxy then runs with
+# mtls.required=false). Do NOT use `set --` here: it would discard the URL and
+# every extra argument the caller passed.
+run_curl() {
+  exec curl \
+    --connect-timeout 5 \
+    --max-time 20 \
+    --proxy "${HTTPS_PROXY:-http://proxy:8080}" \
+    --cacert "${CURL_CA_BUNDLE:-/etc/egressguard/ca.pem}" \
+    --proxy-header "X-EgressGuard-Agent: ${EGRESS_AGENT_TOKEN}" \
+    "$@"
+}
 
 if [ -n "${EGRESS_CLIENT_CERT:-}" ] && [ -n "${EGRESS_CLIENT_KEY:-}" ]; then
-  set -- "$@" --cert "$EGRESS_CLIENT_CERT" --key "$EGRESS_CLIENT_KEY"
+  run_curl --cert "$EGRESS_CLIENT_CERT" --key "$EGRESS_CLIENT_KEY" "$@"
+else
+  run_curl "$@"
 fi
-
-exec curl "$@"
