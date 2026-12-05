@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -210,6 +211,39 @@ func TestPersistClientCertCombined(t *testing.T) {
 		}
 		if perm := fi.Mode().Perm(); perm != 0o640 {
 			t.Fatalf("client.pem mode = %o, want 640", perm)
+		}
+	}
+}
+
+func TestClientCertSAN(t *testing.T) {
+	c, err := New("", 0, time.Hour)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cert, err := c.ClientCertFor("agent-s")
+	if err != nil {
+		t.Fatalf("ClientCertFor: %v", err)
+	}
+	parsed, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(parsed.DNSNames) != 1 || parsed.DNSNames[0] != "agent-s" {
+		t.Fatalf("SAN = %v, want [agent-s]", parsed.DNSNames)
+	}
+	if parsed.Subject.CommonName != "agent-s" {
+		t.Fatalf("CN = %q, want agent-s", parsed.Subject.CommonName)
+	}
+}
+
+func TestClientCertRejectsInvalidAgentID(t *testing.T) {
+	c, err := New("", 0, time.Hour)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, bad := range []string{"", "Demo-Agent", "a_b", "a b", "a/b", strings.Repeat("a", 65)} {
+		if _, err := c.ClientCertFor(bad); err == nil {
+			t.Fatalf("expected invalid agent id %q to be rejected", bad)
 		}
 	}
 }

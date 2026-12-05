@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -238,6 +239,9 @@ func (c *Cache) clientCert(agent string, force bool) (*tls.Certificate, error) {
 	if agent == "" {
 		return nil, errors.New("certcache: empty agent name")
 	}
+	if !agentIDRe.MatchString(agent) {
+		return nil, fmt.Errorf("certcache: invalid agent id %q (want [a-z0-9-]{1,64})", agent)
+	}
 	now := time.Now()
 
 	c.mu.Lock()
@@ -288,6 +292,7 @@ func (c *Cache) signClientCert(agent string, pub *ecdsa.PublicKey, now time.Time
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: agent, Organization: []string{"EgressGuard"}},
+		DNSNames:     []string{agent},
 		NotBefore:    now.Add(-leafBack),
 		NotAfter:     now.Add(c.ttl),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -535,6 +540,8 @@ func (c *Cache) leafFor(host string) (*tls.Certificate, error) {
 	c.leaves[host] = &leaf{cert: cert, exp: tmpl.NotAfter}
 	return cert, nil
 }
+
+var agentIDRe = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
 func normalize(h string) string {
 	if len(h) > 0 && h[len(h)-1] == '.' {

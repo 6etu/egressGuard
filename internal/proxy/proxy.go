@@ -343,10 +343,15 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 				return errors.New("mtls: client presented no certificate")
 			}
 			leaf := cs.PeerCertificates[0]
-			if got := leaf.Subject.CommonName; got != want {
-				return fmt.Errorf("mtls: client certificate CN %q does not match agent %q", got, want)
+			// CN and SAN must both designate exactly the same agent: no
+			// prefix, no empty string, no wildcard. Exact comparison only.
+			if got := leaf.Subject.CommonName; got == "" || got != want {
+				return fmt.Errorf("mtls: client certificate CN %q does not exactly match agent %q", got, want)
 			}
-			// The chain and CN prove the agent; the key check proves the
+			if len(leaf.DNSNames) != 1 || leaf.DNSNames[0] != want {
+				return fmt.Errorf("mtls: client certificate SAN %v does not exactly match agent %q", leaf.DNSNames, want)
+			}
+			// The chain and identity prove the agent; the key check proves the
 			// certificate is still current (a rotated-out key stops working
 			// after the grace window, even though the CA would still trust it).
 			pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
