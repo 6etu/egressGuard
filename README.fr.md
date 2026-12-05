@@ -12,6 +12,8 @@ valeurs par défaut fail-closed.
 
 ![CI](https://github.com/6etu/egressGuard/actions/workflows/ci.yml/badge.svg)
 
+![Démo](docs/demo.gif)
+
 ## Prérequis
 
 - **Go 1.27** — build depuis les sources (`go.mod`).
