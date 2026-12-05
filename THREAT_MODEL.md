@@ -92,6 +92,14 @@ both at once — do it during a maintenance window.
 - `data/` (vault, master key, CA key) is never committed and excluded from
   the build context.
 
+## v0.6 hardening notes
+- **Admin token**: the demo config commits a demo `admin_token`; production must set a real, high-entropy secret outside version control.
+- **Echo scan false positive**: on a bound host, a response that legitimately contains the placeholder string is blocked fail-closed (by design, not a leak).
+- **Host normalization**: a trailing dot, uppercase and `user@` userinfo all normalize to the same allowed host; the policy is applied to the normalized host.
+- **Response size cap**: a bound response larger than `max_body_bytes` is blocked fail-closed.
+- **Rekey recovery**: `vault rekey` writes `.bak` copies of the master key and vault and restores them if a write fails; if the proxy will not start after a rekey, restore both from `.bak` and restart.
+- **SSRF proof**: `resolvePinned` is covered by `go test`; the compose job also asserts a literal via the proxy → 403 (a direct connection fails the step).
+
 ## In scope for reports
 Policy bypass, SSRF guard bypass, broker substitution or leak, admin guard
 bypass, fail-closed regression. See `SECURITY.md`.

@@ -29,7 +29,7 @@ AI agents (LLMs, MCP servers, untrusted code) run code they do not fully control
 - Deny-by-default: any destination without a rule is blocked at CONNECT with 403. (PROVEN BY CI — `pastebin.com` → `deny_no_rule`)
 - No substitution off-binding: a placeholder sent to an allowed but unbound host is rejected without substitution. (PROVEN BY CI — `EGRESS_PHC_gh` → `example.com` → 403 `deny_placeholder`)
 - Admin isolation: the sandbox cannot reach the admin listener. (PROVEN BY CI)
-- Anti-SSRF: literal IPs refused, resolution + filtering of private/loopback/link-local/CGNAT/mapped-IPv6 ranges, redirects not followed, each hop re-evaluated by policy. (COVERED BY `go test`)
+- Anti-SSRF: literal IPs refused, resolution + filtering of private/loopback/link-local/CGNAT/mapped-IPv6 ranges, redirects not followed, each hop re-evaluated by policy. (COVERED BY `go test`; the compose job also asserts a literal via the proxy → 403)
 - Credential brokering: secret substituted at egress for one exact binding (agent + host + path + method), never in cleartext in argv, sandbox env or logs. (COVERED BY `go test`)
 - Cleartext HTTP refused, upstream forced to HTTP/1.1, `close_notify` always sent. (COVERED BY `go test`)
 - mTLS per sandbox (off by default, enabled in the compose demo): a per-agent client certificate is verified at CONNECT, so a stolen token alone is useless. (PROVEN BY CI — compose + integration tests)
@@ -56,6 +56,13 @@ With `mtls.required` on, every tool that calls the proxy must present the agent'
 - **Node** — `new https.Agent({ cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) })`.
 
 These recipes are documentation; only the `curl` path (`egress-curl`) is exercised by the Compose CI job.
+
+## Hardening notes (v0.6)
+- **Admin token in the demo is public**: `deploy/compose/config.json` sets `admin_token` to a demo value. In production set a real, high-entropy token outside version control.
+- **Echo scan false positives**: on a host with a binding, a response that legitimately contains the placeholder string is blocked fail-closed. Intentional (fail-closed), not a leak.
+- **Host normalization**: `example.com.`, `EXAMPLE.COM` and `user@example.com` all resolve to the same allowed host; the policy is applied to the normalized host.
+- **Response size cap**: a bound host returning a body larger than `max_body_bytes` is blocked fail-closed.
+- **Rekey recovery**: `vault rekey` backs up `master.key` and `vault.json` to `.bak`; if the proxy cannot start afterwards, restore both from `.bak` and restart.
 
 ## Architecture
 
