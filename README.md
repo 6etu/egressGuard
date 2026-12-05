@@ -1,5 +1,10 @@
 # EgressGuard
 
+> **v0.1 — not audited, not for production.** EgressGuard performs TLS
+> interception (a home-grown MITM CA). It has not been reviewed by a third
+> party. Do not deploy it to protect real secrets without an independent
+> security review.
+
 Self-hosted, deny-by-default egress proxy for AI agents and MCP servers.
 CONNECT + MITM, per-agent allowlist, hot reload (SIGHUP + file watch),
 credential brokering, exfiltration heuristics, embedded dashboard, and

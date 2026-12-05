@@ -1,5 +1,10 @@
 # EgressGuard
 
+> **v0.1 — non audité, pas pour la production.** EgressGuard réalise de
+> l'interception TLS (une AC MITM maison). Il n'a pas été relu par un tiers.
+> Ne le déployez pas pour protéger de vrais secrets sans un audit de sécurité
+> indépendant.
+
 Proxy de sortie auto-hébergé, deny-by-default, pour agents IA et serveurs MCP.
 CONNECT + MITM, allowlist par agent, rechargement à chaud (SIGHUP + file watch),
 credential brokering, heuristiques d'exfiltration, dashboard embarqué, et
