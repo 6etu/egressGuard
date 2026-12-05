@@ -29,7 +29,7 @@ Les agents IA (LLM, MCP, code non fiable) exécutent du code qu'ils ne contrôle
 - Deny-by-default : toute destination sans règle est bloquée au CONNECT avec 403. (PROUVÉ PAR LA CI — `pastebin.com` → `deny_no_rule`)
 - Refus de substitution hors liaison : un placeholder envoyé à un hôte autorisé mais non lié est rejeté sans substitution. (PROUVÉ PAR LA CI — `EGRESS_PHC_gh` → `example.com` → 403 `deny_placeholder`)
 - Isolation de l'admin : le sandbox ne peut pas atteindre l'écouteur admin. (PROUVÉ PAR LA CI)
-- Anti-SSRF : refus des IP littérales, résolution + filtrage des plages privées/loopback/link-local/CGNAT/IPv6 mapped, redirections non suivies, chaque hop repasse par la policy. (COUVERT PAR `go test`)
+- Anti-SSRF : refus des IP littérales, résolution + filtrage des plages privées/loopback/link-local/CGNAT/IPv6 mapped, redirections non suivies, chaque hop repasse par la policy. (COUVERT PAR `go test` ; le job compose vérifie aussi qu'une littérale via le proxy → 403)
 - Credential brokering : secret substitué à la sortie pour une liaison exacte (agent + hôte + chemin + méthode), jamais en clair dans argv, env du sandbox ou les logs. (COUVERT PAR `go test`)
 - HTTP clair refusé, upstream forcé en HTTP/1.1, `close_notify` toujours envoyé. (COUVERT PAR `go test`)
 - mTLS par sandbox (désactivé par défaut, activé dans la démo compose) : un certificat client par agent est vérifié au CONNECT, donc un token volé seul est inutile. (PROUVÉ PAR LA CI — compose + tests d'intégration)
@@ -56,6 +56,13 @@ Avec `mtls.required` activé, tout outil qui appelle le proxy doit présenter le
 - **Node** — `new https.Agent({ cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) })`.
 
 Ces recettes sont de la documentation ; seul le chemin `curl` (`egress-curl`) est exercé par le job Compose de la CI.
+
+## Notes de durcissement (v0.6)
+- **Token admin de la démo public** : `deploy/compose/config.json` fixe `admin_token` à une valeur de démo. En production, définir un vrai token à haute entropie hors du versionnement.
+- **Faux positifs du scan d'écho** : sur un hôte lié, une réponse contenant légitimement la chaîne placeholder est bloquée fail-closed. Intentionnel (fail-closed), pas une fuite.
+- **Normalisation d'hôte** : `example.com.`, `EXAMPLE.COM` et `user@example.com` désignent le même hôte autorisé ; la policy s'applique à l'hôte normalisé.
+- **Plafond de taille de réponse** : un hôte lié renvoyant un corps plus grand que `max_body_bytes` est bloqué fail-closed.
+- **Récupération rekey** : `vault rekey` sauvegarde `master.key` et `vault.json` en `.bak` ; si le proxy ne démarre plus, restaurer les deux depuis `.bak` et redémarrer.
 
 ## Architecture
 

@@ -2,6 +2,8 @@ package broker
 
 import (
 	"crypto/rand"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -46,5 +48,31 @@ func TestVaultRekeyAllOrNothing(t *testing.T) {
 	// The good entry must still decrypt with the old key (vault unchanged).
 	if got, err := v.Get(oldKey, "good"); err != nil || got != "value" {
 		t.Fatalf("vault changed despite a failed rekey: %q, %v", got, err)
+	}
+}
+
+func TestVaultBackupRestore(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.json")
+	v := &Vault{Version: 1, Secrets: map[string]string{}}
+	if err := v.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := Backup(path); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	// Corrupt the original, then restore from the backup.
+	if err := os.WriteFile(path, []byte("corrupted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(path); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) == "corrupted" {
+		t.Fatal("restore did not replace the corrupted file")
 	}
 }

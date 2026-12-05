@@ -277,13 +277,23 @@ func runVault(cfgPath string, args []string) {
 		if err := vault.Rekey(oldKey, newKey); err != nil {
 			log.Fatalf("vault rekey: %v", err)
 		}
-		// All-or-nothing at the vault level (Rekey is in-memory); write the new
-		// key then the vault, both atomically. Restart the proxy afterwards.
+		// Back up the current key and vault first, and restore them if a write
+		// fails, so a crash can never leave a half-rekeyed (unreadable) vault.
+		if err := broker.Backup(cfg.Broker.MasterKeyFile); err != nil {
+			log.Fatalf("vault rekey: backup key: %v", err)
+		}
+		if err := broker.Backup(cfg.Broker.VaultFile); err != nil {
+			log.Fatalf("vault rekey: backup vault: %v", err)
+		}
 		if err := broker.WriteKey(cfg.Broker.MasterKeyFile, newKey); err != nil {
-			log.Fatalf("vault rekey: %v", err)
+			_ = broker.Restore(cfg.Broker.MasterKeyFile)
+			_ = broker.Restore(cfg.Broker.VaultFile)
+			log.Fatalf("vault rekey: %v (restored from .bak)", err)
 		}
 		if err := vault.Save(cfg.Broker.VaultFile); err != nil {
-			log.Fatalf("vault rekey: %v", err)
+			_ = broker.Restore(cfg.Broker.MasterKeyFile)
+			_ = broker.Restore(cfg.Broker.VaultFile)
+			log.Fatalf("vault rekey: %v (restored from .bak)", err)
 		}
 		fmt.Println("rekeyed")
 	default:

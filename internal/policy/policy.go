@@ -7,10 +7,19 @@ package policy
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+// agentNameRe is the single rule for agent identifiers (also used by certcache
+// via ValidAgentName). It accepts the names used across configs/tests/compose
+// (lowercase, digits, hyphen) and rejects "", "." and "..".
+var agentNameRe = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
+
+// ValidAgentName reports whether name is a valid agent identifier.
+func ValidAgentName(name string) bool { return agentNameRe.MatchString(name) }
 
 // Rule is a single allow rule. All fields are ANDed; empty fields mean "any"
 // except Ports, where empty means "the configured CONNECT ports" (443 by
@@ -64,7 +73,6 @@ func (s *Set) Match(agent *Agent, host string, port int, method string) (*Rule, 
 		return nil, false
 	}
 	host = normalizeHost(host)
-	method = strings.ToUpper(method)
 	for i := range agent.Rules {
 		r := &agent.Rules[i]
 		if !matchAnyDomain(r.Domains, host) {
@@ -130,7 +138,9 @@ func matchMethod(methods []string, method string) bool {
 		return true
 	}
 	for _, m := range methods {
-		if strings.EqualFold(m, method) {
+		// Methods are normalized to uppercase at load (Validate); compare
+		// strictly so a lowercase or mixed-case request method is rejected.
+		if m == method {
 			return true
 		}
 	}
@@ -141,9 +151,10 @@ func matchMethod(methods []string, method string) bool {
 // policy is rejected before it is ever swapped in.
 func (s *Set) Validate() error {
 	seen := map[string]bool{}
-	for _, a := range s.Agents {
-		if a.Name == "" {
-			return fmt.Errorf("agent with empty name")
+	for i := range s.Agents {
+		a := &s.Agents[i]
+		if !ValidAgentName(a.Name) {
+			return fmt.Errorf("agent name %q must match [a-z0-9-]{1,64} (no empty, dot or dot-dot)", a.Name)
 		}
 		if a.Token == "" {
 			return fmt.Errorf("agent %q has empty token", a.Name)
@@ -155,7 +166,8 @@ func (s *Set) Validate() error {
 		if len(a.Rules) == 0 {
 			return fmt.Errorf("agent %q has no rules (deny-by-default would block everything)", a.Name)
 		}
-		for _, r := range a.Rules {
+		for j := range a.Rules {
+			r := &a.Rules[j]
 			if len(r.Domains) == 0 {
 				return fmt.Errorf("agent %q has a rule with no domains", a.Name)
 			}
@@ -172,10 +184,12 @@ func (s *Set) Validate() error {
 					return fmt.Errorf("agent %q has invalid port %d", a.Name, p)
 				}
 			}
-			for _, m := range r.Methods {
-				if m == "" {
+			for k := range r.Methods {
+				if r.Methods[k] == "" {
 					return fmt.Errorf("agent %q has an empty method", a.Name)
 				}
+				// Normalize at load; Match compares strictly afterwards.
+				r.Methods[k] = strings.ToUpper(r.Methods[k])
 			}
 		}
 	}
