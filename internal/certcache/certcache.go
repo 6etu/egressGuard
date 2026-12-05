@@ -297,10 +297,10 @@ func (c *Cache) ClientTTL() time.Duration { return c.ttl }
 // certificate is only cached in memory and no file is written, which is what
 // in-process tests use.
 func (c *Cache) PersistClientCert(dir, agent string) (certPath, keyPath string, err error) {
-	return c.persist(dir, agent, false)
+	return c.publishClientCert(dir, agent, false)
 }
 
-func (c *Cache) persist(dir, agent string, force bool) (certPath, keyPath string, err error) {
+func (c *Cache) publishClientCert(dir, agent string, force bool) (certPath, keyPath string, err error) {
 	cert, err := c.clientCert(agent, force)
 	if err != nil {
 		return "", "", err
@@ -309,7 +309,15 @@ func (c *Cache) persist(dir, agent string, force bool) (certPath, keyPath string
 		return "", "", nil
 	}
 	sub := filepath.Join(dir, safeName(agent))
-	if err := os.MkdirAll(sub, 0o700); err != nil {
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		return "", "", err
+	}
+	// Explicit chmod so the sandbox (supplementary group 65532) can traverse the
+	// per-agent sub-directory regardless of the process umask. 0750 gives the
+	// group r-x: the sandbox reads its own cert/key, and the CA private key at
+	// 0600 is unaffected. The residual limit (any sandbox in group 65532 can
+	// read every agent's sub-directory) is documented in THREAT_MODEL.md.
+	if err := os.Chmod(sub, 0o750); err != nil {
 		return "", "", err
 	}
 	certPath = filepath.Join(sub, "cert.pem")
@@ -383,7 +391,7 @@ func (c *Cache) StartRenewer(dir string, interval time.Duration, agents func() [
 				return
 			case <-t.C:
 				for _, a := range agents() {
-					if _, _, err := c.persist(dir, a, true); err != nil && onError != nil {
+					if _, _, err := c.publishClientCert(dir, a, true); err != nil && onError != nil {
 						onError(err)
 					}
 				}

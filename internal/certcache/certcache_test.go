@@ -91,6 +91,13 @@ func TestPersistClientCert(t *testing.T) {
 	// The key must be group-readable (0640) but never world-readable, and the
 	// cert public (0644). POSIX modes are meaningless on Windows, so skip there.
 	if runtime.GOOS != "windows" {
+		// The per-agent sub-directory must be group-traversable (0750) so the
+		// sandbox (supplementary group) can reach its own cert/key.
+		if di, err := os.Stat(filepath.Dir(certPath)); err == nil {
+			if perm := di.Mode().Perm(); perm != 0o750 {
+				t.Fatalf("sub-dir mode = %o, want 750", perm)
+			}
+		}
 		fi, err := os.Stat(keyPath)
 		if err != nil {
 			t.Fatalf("stat key: %v", err)
@@ -155,7 +162,7 @@ func TestClientCertRenewReusesKey(t *testing.T) {
 	}
 
 	// Force a renewal, exactly what the background renewer does at ttl/2.
-	certPath2, keyPath2, err := c.persist(dir, "agent-r", true)
+	certPath2, keyPath2, err := c.publishClientCert(dir, "agent-r", true)
 	if err != nil {
 		t.Fatalf("renew: %v", err)
 	}
