@@ -182,3 +182,37 @@ func TestClientCertRenewReusesKey(t *testing.T) {
 		t.Fatal("renewal changed the key pair; the on-disk cert/key would disagree during the swap")
 	}
 }
+
+func TestPersistClientCertCombined(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New(filepath.Join(dir, "ca.pem"), 0, time.Hour)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, _, err := c.PersistClientCert(dir, "agent-c"); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	clientPath := filepath.Join(dir, "agent-c", "client.pem")
+	data, err := os.ReadFile(clientPath)
+	if err != nil {
+		t.Fatalf("read client.pem: %v", err)
+	}
+	// Certificate first, then the key, in a single PEM file.
+	block1, rest := pem.Decode(data)
+	if block1 == nil || block1.Type != "CERTIFICATE" {
+		t.Fatalf("first PEM block = %v, want CERTIFICATE", block1)
+	}
+	block2, _ := pem.Decode(rest)
+	if block2 == nil || block2.Type != "EC PRIVATE KEY" {
+		t.Fatalf("second PEM block = %v, want EC PRIVATE KEY", block2)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(clientPath)
+		if err != nil {
+			t.Fatalf("stat client.pem: %v", err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o640 {
+			t.Fatalf("client.pem mode = %o, want 640", perm)
+		}
+	}
+}

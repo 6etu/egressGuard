@@ -44,6 +44,19 @@ Les agents IA (LLM, MCP, code non fiable) exécutent du code qu'ils ne contrôle
 
 Niveau de preuve section 2 : chaque puce est étiquetée ci-dessus ; le reste est de la revue de code — non exécuté.
 
+## Outils clients (mTLS)
+
+Avec `mtls.required` activé, tout outil qui appelle le proxy doit présenter le certificat client de l'agent. Le proxy publie, par agent sous `<client_dir>/<agent>/` : `cert.pem` (0644), `key.pem` (0640) et `client.pem` (certificat + clé dans un seul fichier, 0640). Dans la démo Compose, chaque sandbox ne monte que son propre volume par agent sur `/etc/egressguard` ; les variables d'environnement sont donc `EGRESS_CLIENT_CERT` et `EGRESS_CLIENT_KEY` (toutes deux sous `/etc/egressguard/`).
+
+- **curl** — `egress-curl` passe déjà `--cert "$EGRESS_CLIENT_CERT" --key "$EGRESS_CLIENT_KEY"`.
+- **git** — `git -c http.sslCert="$EGRESS_CLIENT_CERT" -c http.sslKey="$EGRESS_CLIENT_KEY" …`, ou exporter `GIT_SSL_CERT` / `GIT_SSL_KEY`.
+- **pip** — `pip --client-cert "$(dirname "$EGRESS_CLIENT_CERT")/client.pem" …`, ou `PIP_CLIENT_CERT` vers ce fichier unique. `PIP_CERT` / `REQUESTS_CA_BUNDLE` règlent la confiance CA, **pas** le certificat client.
+- **npm** — limité au registre : dans `.npmrc`, `//registry.example.com/:certfile=…` et `//registry.example.com/:keyfile=…` (les `cert`/`key` globaux sont dépréciés).
+- **Python requests** — `requests.get(url, cert=("/path/cert.pem", "/path/key.pem"))` (3 lignes : lire les deux fichiers, passer `cert=`).
+- **Node** — `new https.Agent({ cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) })`.
+
+Ces recettes sont de la documentation ; seul le chemin `curl` (`egress-curl`) est exercé par le job Compose de la CI.
+
 ## Architecture
 
 ### Réseau (une ligne par flux)

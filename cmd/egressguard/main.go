@@ -43,6 +43,11 @@ func main() {
 	if *caFile != "" {
 		cfg.CAFile = *caFile
 	}
+	// Refuse to start on an open admin or disabled mTLS on a non-loopback bind,
+	// unless the explicit escape hatch is set (fail-closed at boot).
+	if err := cfg.ValidateStartup(); err != nil {
+		log.Fatalf("egressguard: %v", err)
+	}
 	if cfg.UpstreamInsecureSkipVerify {
 		log.Printf("egressguard: WARNING upstream_insecure_skip_verify is enabled: upstream certificates are NOT verified")
 	}

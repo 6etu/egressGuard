@@ -44,6 +44,19 @@ AI agents (LLMs, MCP servers, untrusted code) run code they do not fully control
 
 Proof level section 2: each bullet is labelled above; the rest is code review — not executed.
 
+## Client tooling (mTLS)
+
+With `mtls.required` on, every tool that calls the proxy must present the agent's client certificate. The proxy publishes, per agent under `<client_dir>/<agent>/`: `cert.pem` (0644), `key.pem` (0640) and `client.pem` (certificate + key in one file, 0640). In the Compose demo each sandbox mounts only its own per-agent volume at `/etc/egressguard`, so the env vars are `EGRESS_CLIENT_CERT` and `EGRESS_CLIENT_KEY` (both under `/etc/egressguard/`).
+
+- **curl** — `egress-curl` already passes `--cert "$EGRESS_CLIENT_CERT" --key "$EGRESS_CLIENT_KEY"`.
+- **git** — `git -c http.sslCert="$EGRESS_CLIENT_CERT" -c http.sslKey="$EGRESS_CLIENT_KEY" …`, or export `GIT_SSL_CERT` / `GIT_SSL_KEY`.
+- **pip** — `pip --client-cert "$(dirname "$EGRESS_CLIENT_CERT")/client.pem" …`, or set `PIP_CLIENT_CERT` to that single file. `PIP_CERT` / `REQUESTS_CA_BUNDLE` set the CA trust, **not** the client certificate.
+- **npm** — registry-scoped only: in `.npmrc`, `//registry.example.com/:certfile=…` and `//registry.example.com/:keyfile=…` (the global `cert`/`key` are deprecated).
+- **Python requests** — `requests.get(url, cert=("/path/cert.pem", "/path/key.pem"))` (3 lines: read the two files, pass `cert=`).
+- **Node** — `new https.Agent({ cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) })`.
+
+These recipes are documentation; only the `curl` path (`egress-curl`) is exercised by the Compose CI job.
+
 ## Architecture
 
 ### Network (one line per flow)

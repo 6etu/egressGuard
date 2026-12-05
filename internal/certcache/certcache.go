@@ -322,6 +322,7 @@ func (c *Cache) publishClientCert(dir, agent string, force bool) (certPath, keyP
 	}
 	certPath = filepath.Join(sub, "cert.pem")
 	keyPath = filepath.Join(sub, "key.pem")
+	clientPath := filepath.Join(sub, "client.pem")
 
 	key, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
 	if !ok {
@@ -343,6 +344,24 @@ func (c *Cache) publishClientCert(dir, agent string, force bool) (certPath, keyP
 	}
 	if err := writeFileAtomic(keyPath, keyPEM, 0o640); err != nil {
 		return "", "", err
+	}
+	// Combined cert+key in one PEM (certificate first), for tools that take a
+	// single client-certificate file (e.g. pip --client-cert). Same 0640 and
+	// atomic write as the separate key file.
+	clientPEM := make([]byte, 0, len(certPEM)+len(keyPEM))
+	clientPEM = append(clientPEM, certPEM...)
+	clientPEM = append(clientPEM, keyPEM...)
+	if err := writeFileAtomic(clientPath, clientPEM, 0o640); err != nil {
+		return "", "", err
+	}
+	// Publish the public CA next to the agent's key so a sandbox that mounts
+	// only its own per-agent volume can still verify the proxy. The CA private
+	// key is never written here (it stays in the proxy-only ca_file directory).
+	if len(c.caPEM) > 0 {
+		caPath := filepath.Join(sub, "ca.pem")
+		if err := writeFileAtomic(caPath, c.caPEM, 0o644); err != nil {
+			return "", "", err
+		}
 	}
 	return certPath, keyPath, nil
 }
