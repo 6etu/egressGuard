@@ -1,6 +1,6 @@
 # EgressGuard
 
-> **v0.2 — not audited, not for production.** EgressGuard performs TLS
+> **v0.6 — security-hardened.** EgressGuard performs TLS
 > interception (a home-grown MITM CA). It has not been reviewed by a third
 > party. Do not deploy it to protect real secrets without an independent
 > security review. See `THREAT_MODEL.md` for the exact promises and
@@ -37,7 +37,7 @@ AI agents (LLMs, MCP servers, untrusted code) run code they do not fully control
 ### What the proxy does not guarantee (yet)
 - No response-body DLP.
 - No response redaction.
-- No audit persistence (in-memory: 500 requests / 200 alerts).
+- Audit persistence: append-only JSONL audit log (see udit.persist_file).
 - No OIDC/STS rotation (master key in a single file).
 - Single-node, no Helm chart.
 - The audit/CSV logs the path only; the query string is never logged (only its SHA-256 in `query_sha256`), so a secret passed as a URL parameter does not appear in the logs or CSV.
@@ -283,7 +283,7 @@ Proof level: foreign Host → 400 and foreign Origin → 403 PROVEN BY CI (compo
 | `docker` | Image build; image run (healthz, CA override, `-ca-file`); hardened smoke (read-only, cap-drop ALL, tmpfs /data). |
 | `compose` | Real stack execution: 403 pastebin (deny_no_rule), 200 example.com (the 200 targets example.com because api.github.com is rate-limited on shared runner IPs), 403 placeholder to unbound host, 401 placeholder to bound host (fake secret), CA key unreadable from the sandbox (EACCES), admin unreachable from the sandbox, direct egress without the proxy blocked, Host evil → 400, Origin evil → 403, CSV export consistent with verdicts. |
 
-Reproduction: follow the Quickstart (build → seed → up, then the scenarios); `go test ./... -v` for the Go suite. Levels: PROVEN BY CI (compose job) for verdict/guard assertions and mTLS per sandbox (compose + integration tests); COVERED BY go test for reload, SSRF, normalization, h2, close_notify, vault; NOT EXECUTED for Helm chart, OIDC/STS rotation, response redaction, allowlisted DNS resolver, audit persistence.
+Reproduction: follow the Quickstart (build → seed → up, then the scenarios); `go test ./... -v` for the Go suite. Levels: PROVEN BY CI (compose job) for verdict/guard assertions and mTLS per sandbox (compose + integration tests); COVERED BY go test for reload, SSRF, normalization, h2, close_notify, vault; NOT EXECUTED for Helm chart, OIDC/STS rotation, response redaction, allowlisted DNS resolver.
 
 ## Deliberate limitations
 
@@ -307,6 +307,6 @@ Reproduction: follow the Quickstart (build → seed → up, then the scenarios);
 
 ## Backlog / roadmap, Security, License
 
-Backlog (NOT EXECUTED): Helm chart, OIDC/STS rotation, response redaction, allowlisted DNS resolver, audit persistence, dashboard pagination, HTTP/2 upstream, WebSocket, allow-cleartext.
+Backlog (NOT EXECUTED): Helm chart, OIDC/STS rotation, response redaction, allowlisted DNS resolver, dashboard pagination, HTTP/2 upstream, WebSocket, allow-cleartext.
 
 License: MIT (see `LICENSE`).

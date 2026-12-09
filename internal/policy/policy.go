@@ -5,6 +5,7 @@
 package policy
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"regexp"
@@ -57,14 +58,7 @@ func (s *Set) AgentByToken(tok string) (*Agent, bool) {
 
 // subtleCompare is a constant-time string comparison for tokens.
 func subtleCompare(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	var v byte
-	for i := 0; i < len(a); i++ {
-		v |= a[i] ^ b[i]
-	}
-	return v == 0
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 // Match returns the first rule allowing host:port:method for agent.

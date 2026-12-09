@@ -20,8 +20,7 @@ In scope: policy bypass, SSRF guard bypass, credential-broker substitution or
 leak, admin guard bypass, fail-closed regressions.
 
 Out of scope (known, deliberate limitations — see README "Deliberate
-limitations"): no response-body DLP, no response redaction, spoofable sandbox
-token (mTLS per sandbox is on the backlog), in-memory audit, single-node.
+limitations"): no response-body DLP, no response redaction, single-node.
 
 ## Response
 

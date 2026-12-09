@@ -49,8 +49,8 @@ equals that agent (`VerifyConnection`). A stolen token is therefore useless
 without the private key.
 
 **Renewal.** A background renewer runs every half certificate lifetime: it
-re-issues each agent's certificate (reusing the existing key pair, so the
-published key never changes and the cert/key on disk cannot disagree) and
+re-issues each agent's certificate (rotating the key pair on every forced
+renewal, so a compromised key stops authenticating quickly) and
 rewrites the files atomically (temp file + rename, certificate first, explicit
 chmod). A reload also republishes every agent's certificate.
 

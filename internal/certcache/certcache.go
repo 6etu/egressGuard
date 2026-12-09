@@ -505,10 +505,17 @@ func (c *Cache) leafFor(host string) (*tls.Certificate, error) {
 			}
 		}
 		if len(c.leaves) >= c.max {
-			for h := range c.leaves {
-				delete(c.leaves, h)
-				break
+			var victim string
+			var victimExp time.Time
+			first := true
+			for h, l := range c.leaves {
+				if first || l.exp.Before(victimExp) {
+					victim = h
+					victimExp = l.exp
+					first = false
+				}
 			}
+			delete(c.leaves, victim)
 		}
 	}
 

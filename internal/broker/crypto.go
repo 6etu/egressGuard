@@ -42,7 +42,7 @@ func LoadOrCreateKey(path string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if err := os.WriteFile(path, key, 0o600); err != nil {
+	if err := WriteKey(path, key); err != nil {
 		return nil, fmt.Errorf("broker: write master key: %w", err)
 	}
 	return key, nil

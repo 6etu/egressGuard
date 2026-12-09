@@ -30,6 +30,7 @@ func dashboardHandler(p *proxy.Proxy) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'")
 		_, _ = w.Write(raw)
 	})
 
@@ -62,17 +63,28 @@ func dashboardHandler(p *proxy.Proxy) http.Handler {
 		})
 		for _, e := range filterEntries(p.Recent(), agent, verdict) {
 			_ = cw.Write([]string{
-				e.TS, e.Agent, e.Method, e.Host, strconv.Itoa(e.Port), e.Path, e.QuerySHA256,
+				e.TS, e.Agent, e.Method, e.Host, strconv.Itoa(e.Port), csvSafe(e.Path), e.QuerySHA256,
 				strconv.FormatInt(e.ReqBytes, 10), strconv.FormatInt(e.RespBytes, 10),
 				strconv.Itoa(e.Status), e.Verdict, e.Rule,
 				e.Binding, strconv.FormatBool(e.Placeholder), e.ReqSHA256,
-				strconv.FormatInt(e.DurationMS, 10), e.Err,
+				strconv.FormatInt(e.DurationMS, 10), csvSafe(e.Err),
 			})
 		}
 		cw.Flush()
 	})
 
 	return mux
+}
+
+func csvSafe(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
 }
 
 func filterEntries(in []audit.Entry, agent, verdict string) []audit.Entry {

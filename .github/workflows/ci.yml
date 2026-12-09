@@ -16,7 +16,7 @@ jobs:
       - name: vet
         run: go vet ./...
       - name: test (includes SIGHUP reload tests)
-        run: go test ./... -v
+        run: go test ./... -race -v
 
   docker:
     runs-on: ubuntu-latest
