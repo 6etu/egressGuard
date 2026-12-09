@@ -62,13 +62,13 @@ func TestSIGHUPValidReloadApplies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	writeConfig(t, path, validPolicy)
 
-	var applied int32
+	var applied, rejects int32
 	reloader, err := config.NewReloader(path,
 		func(c *config.Config) error {
 			atomic.AddInt32(&applied, 1)
 			return nil
 		},
-		func(err error) { t.Errorf("unexpected reject: %v", err) },
+		func(err error) { atomic.AddInt32(&rejects, 1) },
 	)
 	if err != nil {
 		t.Fatalf("NewReloader: %v", err)

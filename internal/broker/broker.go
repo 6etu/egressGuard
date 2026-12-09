@@ -271,13 +271,28 @@ func replacePlaceholder(s, ph, sec string) string {
 	out := strings.ReplaceAll(s, ph, escSec)
 	enc := url.QueryEscape(ph)
 	out = replaceFold(out, enc, escSec)
-	// Non-canonical encodings (e.g. lowercase hex) that survived the fold are
-	// handled on the encoded string, never by decoding the whole value.
-	if dec, err := url.QueryUnescape(out); err == nil &&
-		strings.Contains(asciiLower(dec), asciiLower(ph)) {
-		out = replaceFold(out, enc, escSec)
-	}
+	// Non-canonical percent-encodings (e.g. lowercase hex, or encoding chars
+	// that need not be encoded) are matched per-character and replaced without
+	// decoding the rest of the value.
+	re := percentAwareRegexp(ph)
+	out = re.ReplaceAllString(out, escSec)
 	return out
+}
+
+// percentAwareRegexp builds a regex that matches ph even when its bytes are
+// percent-encoded (in any hex case), without matching unrelated sequences.
+func percentAwareRegexp(ph string) *regexp.Regexp {
+	var b strings.Builder
+	b.WriteString("(?i)")
+	for i := 0; i < len(ph); i++ {
+		c := ph[i]
+		fmt.Fprintf(&b, "(?:%c|%%%02x|%%%02X)", c, c, c)
+	}
+	r, err := regexp.Compile(b.String())
+	if err != nil {
+		return regexp.MustCompile(regexp.QuoteMeta(ph))
+	}
+	return r
 }
 
 // replaceFold is a case-insensitive literal replace that preserves byte offsets.
