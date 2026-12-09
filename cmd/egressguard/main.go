@@ -108,7 +108,7 @@ func main() {
 	// document that already passed Validate.
 	apply := func(next *config.Config) error {
 		p.SetPolicy(&next.Policy)
-		p.log.SetDetection(next.Detect)
+		p.SetDetection(next.Detect)
 		p.Metrics().PolicyReqs.Add(1)
 		log.Printf("egressguard: policy applied (%d agents)", len(next.Policy.Agents))
 		return nil

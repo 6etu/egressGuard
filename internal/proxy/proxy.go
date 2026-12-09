@@ -151,6 +151,9 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 	return p, nil
 }
 
+// SetDetection updates the heuristic thresholds (used on config reload).
+func (p *Proxy) SetDetection(c audit.DetectConfig) { p.log.SetDetection(c) }
+
 // SetPolicy swaps the policy atomically. A nil set is ignored (fail-closed).
 func (p *Proxy) SetPolicy(s *policy.Set) {
 	if s == nil {
