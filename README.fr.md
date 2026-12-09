@@ -1,6 +1,6 @@
 # EgressGuard
 
-> **v0.2 — non audité, pas pour la production.** EgressGuard réalise de
+> **v0.6 — durci.** EgressGuard réalise de
 > l'interception TLS (une AC MITM maison). Il n'a pas été relu par un tiers.
 > Ne le déployez pas pour protéger de vrais secrets sans un audit de sécurité
 > indépendant. Voir `THREAT_MODEL.md` pour les promesses exactes et

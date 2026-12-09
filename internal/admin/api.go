@@ -8,6 +8,7 @@
 package admin
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -114,7 +115,12 @@ func guard(opt Options, next http.Handler) http.Handler {
 			http.Error(w, "invalid Host header", http.StatusBadRequest)
 			return
 		}
-		if opt.Token != "" && !strings.EqualFold(r.Header.Get("Authorization"), "Bearer "+opt.Token) {
+		auth := r.Header.Get("Authorization")
+		tokenOK := false
+		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			tokenOK = subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[7:])), []byte(opt.Token)) == 1
+		}
+		if opt.Token != "" && !tokenOK {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="egressguard"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return

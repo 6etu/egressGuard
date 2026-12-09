@@ -465,6 +465,18 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 					"forbidden: credential placeholder is not allowed for this destination")
 				return
 			}
+		} else {
+			_ = tconn.SetReadDeadline(time.Now().Add(p.cfg.Timeout()))
+			reqBytes, err = readBody(req.Body, p.cfg.MaxBodyBytes)
+			_ = tconn.SetReadDeadline(time.Time{})
+			if err != nil {
+				p.m.Requests.Add(1)
+				p.m.FailClosed.Add(1)
+				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
+				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
+				return
+			}
 		}
 
 		target := "https://" + req.Host + req.URL.Path
@@ -472,11 +484,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			target += "?" + rawQuery
 		}
 		var body *audit.CountingBody
-		if p.broker != nil {
-			body = audit.NewCountingBody(io.NopCloser(bytes.NewReader(reqBytes)), p.cfg.MaxBodyBytes)
-		} else {
-			body = audit.NewCountingBody(req.Body, p.cfg.MaxBodyBytes)
-		}
+		body = audit.NewCountingBody(io.NopCloser(bytes.NewReader(reqBytes)), p.cfg.MaxBodyBytes)
 		// Bound the whole upstream exchange. ResponseHeaderTimeout only
 		// covers the wait for headers; a body that stalls mid-stream would
 		// otherwise hold the tunnel open forever.
@@ -661,13 +669,14 @@ func splitHostPort(hostport string, defPort int) (string, int) {
 	}
 	h, p, err := net.SplitHostPort(hostport)
 	if err != nil {
-		return strings.TrimSuffix(hostport, "."), defPort
+		h = strings.TrimSuffix(hostport, ".")
+		return strings.ToLower(h), defPort
 	}
 	n, err := strconv.Atoi(p)
 	if err != nil {
-		return strings.TrimSuffix(h, "."), defPort
+		return strings.ToLower(strings.TrimSuffix(h, ".")), -1
 	}
-	return strings.TrimSuffix(h, "."), n
+	return strings.ToLower(strings.TrimSuffix(h, ".")), n
 }
 
 // readBody buffers at most max bytes; anything larger is a fail-closed error.

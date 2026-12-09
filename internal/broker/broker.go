@@ -267,14 +267,15 @@ func replacePlaceholder(s, ph, sec string) string {
 	if s == "" || ph == "" || !containsPlaceholder(s, ph) {
 		return s
 	}
-	out := strings.ReplaceAll(s, ph, sec)
+	escSec := url.QueryEscape(sec)
+	out := strings.ReplaceAll(s, ph, escSec)
 	enc := url.QueryEscape(ph)
-	out = replaceFold(out, enc, sec)
+	out = replaceFold(out, enc, escSec)
 	// Non-canonical encodings (e.g. lowercase hex) that survived the fold are
-	// normalised through the decoded value.
+	// handled on the encoded string, never by decoding the whole value.
 	if dec, err := url.QueryUnescape(out); err == nil &&
 		strings.Contains(asciiLower(dec), asciiLower(ph)) {
-		out = replaceFold(dec, ph, sec)
+		out = replaceFold(out, enc, escSec)
 	}
 	return out
 }

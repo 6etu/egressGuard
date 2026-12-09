@@ -60,23 +60,37 @@ function filtered() {
   return data.requests.filter(e => (!a || e.agent === a) && (!v || e.verdict === v));
 }
 
+function td(text) { const e = document.createElement("td"); e.textContent = text; return e; }
 function render() {
   const rows = filtered().slice().reverse();
-  $("rows").innerHTML = rows.map(e => `<tr>
-    <td>${(e.ts || "").slice(11, 19)}</td>
-    <td>${e.agent || ""}</td>
-    <td>${e.method || ""}</td>
-    <td>${e.host || ""}</td>
-    <td>${e.path || ""}</td>
-    <td>${e.req_bytes || 0}</td>
-    <td>${e.resp_bytes || 0}</td>
-    <td>${e.status || ""}</td>
-    <td class="${e.verdict === "allow" ? "allow" : "deny"}">${e.verdict}</td>
-    <td>${e.binding || ""}</td></tr>`).join("");
+  const tbody = $("rows");
+  tbody.textContent = "";
+  for (const e of rows) {
+    const tr = document.createElement("tr");
+    const t = document.createElement("td"); t.textContent = (e.ts || "").slice(11, 19); tr.appendChild(t);
+    tr.appendChild(td(e.agent || ""));
+    tr.appendChild(td(e.method || ""));
+    tr.appendChild(td(e.host || ""));
+    tr.appendChild(td(e.path || ""));
+    tr.appendChild(td(e.req_bytes || 0));
+    tr.appendChild(td(e.resp_bytes || 0));
+    tr.appendChild(td(e.status || ""));
+    const v = document.createElement("td"); v.textContent = e.verdict; v.className = e.verdict === "allow" ? "allow" : "deny"; tr.appendChild(v);
+    tr.appendChild(td(e.binding || ""));
+    tbody.appendChild(tr);
+  }
   $("count").textContent = `${rows.length} / ${data.requests.length}`;
-  $("alerts").innerHTML = data.alerts.slice().reverse().map(a =>
-    `<div class="alert"><b>${a.kind}</b> ${a.agent || ""} ${a.host || ""}<br><span class="muted">${a.detail}</span></div>`).join("")
-    || '<div class="muted">none</div>';
+  const alerts = $("alerts");
+  alerts.textContent = "";
+  const list = data.alerts.slice().reverse();
+  if (list.length === 0) { const d = document.createElement("div"); d.className = "muted"; d.textContent = "none"; alerts.appendChild(d); }
+  else for (const a of list) {
+    const d = document.createElement("div"); d.className = "alert";
+    const b = document.createElement("b"); b.textContent = a.kind; d.appendChild(b); d.appendChild(document.createTextNode(" " + (a.agent || "") + " " + (a.host || "")));
+    const br = document.createElement("br"); d.appendChild(br);
+    const s = document.createElement("span"); s.className = "muted"; s.textContent = a.detail; d.appendChild(s);
+    alerts.appendChild(d);
+  }
   const q = new URLSearchParams();
   if ($("agent").value.trim()) q.set("agent", $("agent").value.trim());
   if ($("verdict").value) q.set("verdict", $("verdict").value);
