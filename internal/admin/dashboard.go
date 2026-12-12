@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/egressguard/egressguard/internal/audit"
 	"github.com/egressguard/egressguard/internal/proxy"
 )
 
-//go:embed assets/dashboard.html
+//go:embed assets/dashboard.html assets/dashboard.js assets/dashboard.css
 var dashboardFS embed.FS
+
+// dashboardCSP has no 'unsafe-inline' and no nonce: JS/CSS are external assets.
+const dashboardCSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 // dashboardHandler serves the embedded UI and the export endpoints. It is
 // mounted behind the same Host/Origin/token guard as the rest of the admin API.
@@ -30,8 +34,15 @@ func dashboardHandler(p *proxy.Proxy) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", dashboardCSP)
 		_, _ = w.Write(raw)
+	})
+
+	mux.HandleFunc("/assets/dashboard.js", func(w http.ResponseWriter, r *http.Request) {
+		serveAsset(w, "assets/dashboard.js", "text/javascript; charset=utf-8")
+	})
+	mux.HandleFunc("/assets/dashboard.css", func(w http.ResponseWriter, r *http.Request) {
+		serveAsset(w, "assets/dashboard.css", "text/css; charset=utf-8")
 	})
 
 	mux.HandleFunc("/requests.json", func(w http.ResponseWriter, r *http.Request) {
@@ -63,10 +74,11 @@ func dashboardHandler(p *proxy.Proxy) http.Handler {
 		})
 		for _, e := range filterEntries(p.Recent(), agent, verdict) {
 			_ = cw.Write([]string{
-				e.TS, e.Agent, e.Method, e.Host, strconv.Itoa(e.Port), csvSafe(e.Path), e.QuerySHA256,
+				csvSafe(e.TS), csvSafe(e.Agent), csvSafe(e.Method), csvSafe(e.Host),
+				strconv.Itoa(e.Port), csvSafe(e.Path), csvSafe(e.QuerySHA256),
 				strconv.FormatInt(e.ReqBytes, 10), strconv.FormatInt(e.RespBytes, 10),
-				strconv.Itoa(e.Status), e.Verdict, e.Rule,
-				e.Binding, strconv.FormatBool(e.Placeholder), e.ReqSHA256,
+				strconv.Itoa(e.Status), csvSafe(e.Verdict), csvSafe(e.Rule),
+				csvSafe(e.Binding), strconv.FormatBool(e.Placeholder), csvSafe(e.ReqSHA256),
 				strconv.FormatInt(e.DurationMS, 10), csvSafe(e.Err),
 			})
 		}
@@ -76,12 +88,30 @@ func dashboardHandler(p *proxy.Proxy) http.Handler {
 	return mux
 }
 
+func serveAsset(w http.ResponseWriter, name, contentType string) {
+	raw, err := dashboardFS.ReadFile(name)
+	if err != nil {
+		http.Error(w, "asset missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	_, _ = w.Write(raw)
+}
+
+// csvSafe prefixes a formula-injection lead with an apostrophe. Leading
+// spaces/tabs are skipped for detection (" =cmd" must not slip through),
+// but the apostrophe is prepended to the original string.
 func csvSafe(v string) string {
 	if v == "" {
 		return v
 	}
-	switch v[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	trimmed := strings.TrimLeft(v, " 	\r\n")
+	if trimmed == "" {
+		return v
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@', '	', '\r', '|', '%':
 		return "'" + v
 	}
 	return v

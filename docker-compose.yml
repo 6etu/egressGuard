@@ -24,7 +24,17 @@ services:
     user: "65532:65532"
     read_only: true
     cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    security_opt:
+      - "no-new-privileges:true"
+      - "seccomp=./deploy/seccomp/egressguard.json"
+    environment:
+      # Demo only: the admin listener sits on a dedicated, sandbox-
+      # unreachable network and is published on host loopback by admin-gw.
+      # Boot posture refuses a non-loopback admin bind without TLS; the
+      # demo satisfies it with a throwaway self-signed cert (see
+      # deploy/compose/tls/) — never reuse it outside the lab.
+      EGRESS_ADMIN_TLS_CERT: "/etc/egressguard-tls/admin.pem"
+      EGRESS_ADMIN_TLS_KEY: "/etc/egressguard-tls/admin.key"
     restart: unless-stopped
     pids_limit: 256
     mem_limit: 256m
@@ -32,6 +42,7 @@ services:
       - /tmp:size=16m,mode=1777
     volumes:
       - ./deploy/compose/config.json:/etc/egressguard/config.json:ro
+      - ./deploy/compose/tls:/etc/egressguard-tls:ro
       - egress-data:/data       # vault + master key: never mounted elsewhere
       - egress-ca:/ca           # CA cert (0644) + key (0600): proxy-only, never in a sandbox
       - certs-demo-agent:/certs/demo-agent     # per-agent client certs (rw, proxy only)

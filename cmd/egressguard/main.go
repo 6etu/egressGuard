@@ -24,14 +24,41 @@ import (
 )
 
 func main() {
+	// Subcommands are routed BEFORE flag.Parse: the global flag package
+	// would otherwise swallow "vault"/"validate" as the first positional
+	// argument and run the proxy. Positional args stop flag parsing, so
+	// "-config" after the subcommand is handled by the subcommand itself.
+	// Flags before the subcommand ("egressguard -config X vault set …", the
+	// documented CI form) are also accepted: peel leading -config pairs,
+	// then dispatch on the first positional.
+	if len(os.Args) > 1 {
+		rest := os.Args[1:]
+		preCfg := ""
+		for len(rest) >= 2 && (rest[0] == "-config" || rest[0] == "--config") {
+			preCfg = rest[1]
+			rest = rest[2:]
+		}
+		if len(rest) > 0 {
+			switch rest[0] {
+			case "vault":
+				runVault(preCfg, rest[1:])
+				return
+			case "validate":
+				runValidate(preCfg, rest[1:])
+				return
+			case "explain":
+				runExplain(preCfg, rest[1:])
+				return
+			}
+		}
+	}
 	cfgPath := flag.String("config", "configs/config.json", "path to the policy document")
 	adminAddr := flag.String("admin-addr", "", "override admin listen address (default: config)")
 	caFile := flag.String("ca-file", "", "override ca_file (default: config)")
 	flag.Parse()
-
-	if len(os.Args) > 1 && os.Args[1] == "vault" {
-		runVault(*cfgPath, os.Args[2:])
-		return
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "usage: egressguard [-config PATH] [-admin-addr ADDR] [-ca-file PATH]\n       egressguard validate -config PATH\n       egressguard explain -config PATH -agent NAME -host HOST [-port N] [-method M]\n       egressguard vault set|list|delete|rekey [-config PATH] [-id ID]\n")
+		os.Exit(2)
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -53,6 +80,17 @@ func main() {
 	if os.Getenv("EGRESS_MTLS_INSECURE_ALLOW_DISABLED") == "true" {
 		cfg.MTLS.InsecureAllowDisabled = true
 		log.Printf("egressguard: fail_closed: mtls.insecure_allow_disabled enabled via env (disabled mTLS allowed)")
+	}
+	// Admin TLS for a non-loopback bind: cert+key from env only (never the
+	// config file). Both must be present — one alone is a broken setup.
+	adminTLSCert := os.Getenv("EGRESS_ADMIN_TLS_CERT")
+	adminTLSKey := os.Getenv("EGRESS_ADMIN_TLS_KEY")
+	if (adminTLSCert == "") != (adminTLSKey == "") {
+		log.Fatalf("egressguard: EGRESS_ADMIN_TLS_CERT and EGRESS_ADMIN_TLS_KEY must both be set (admin TLS)")
+	}
+	cfg.AdminTLSCert, cfg.AdminTLSKey = adminTLSCert, adminTLSKey
+	if cfg.AdminTLSConfigured() {
+		log.Printf("egressguard: admin TLS enabled (cert %s)", adminTLSCert)
 	}
 	// Refuse to start on an open admin or disabled mTLS on a non-loopback bind,
 	// unless the explicit escape hatch is set (fail-closed at boot).
@@ -105,24 +143,26 @@ func main() {
 	}
 
 	// apply is the only path that swaps the policy: it is called with a
-	// document that already passed Validate.
+	// document that already passed Validate AND the reloadable-field check
+	// (the Reloader refuses any change outside policy/detect).
+	//
+	// Vault: broker bindings are frozen by the reload check, so the provider
+	// stays valid — but the vault *contents* are read at boot. Reloading them
+	// would mean swapping broker.Broker under in-flight requests
+	// (proxy.SetBroker is a plain assignment, broker.Vault has no mutex):
+	// that race is worse than the staleness. A `vault set/delete` done while
+	// the proxy runs therefore takes effect at the next restart; say so
+	// loudly instead of pretending otherwise.
 	apply := func(next *config.Config) error {
 		p.SetPolicy(&next.Policy)
 		p.SetDetection(next.Detect)
+		if next.Broker.Enabled {
+			log.Printf("egressguard: WARNING vault reloaded only at next restart (vault set/delete while running is not picked up live)")
+		}
 		p.Metrics().PolicyReqs.Add(1)
 		log.Printf("egressguard: policy applied (%d agents)", len(next.Policy.Agents))
 		return nil
 	}
-	reload := func() error {
-		next, err := config.Load(*cfgPath)
-		if err != nil {
-			p.Metrics().PolicyStale.Add(1)
-			log.Printf("egressguard: reload rejected, keeping previous policy: %v", err)
-			return err
-		}
-		return apply(next)
-	}
-
 	rl, err := config.NewReloader(*cfgPath, apply, func(err error) {
 		p.Metrics().PolicyStale.Add(1)
 		log.Printf("egressguard: reload rejected, keeping previous policy: %v", err)
@@ -130,6 +170,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("egressguard: reloader: %v", err)
 	}
+	// The boot document is the baseline: a reload may only touch policy and
+	// detect. The admin POST goes through rl.Reload, so it gets exactly the
+	// same serialized, checked path as fsnotify and SIGHUP.
+	rl.SeedBaseline(cfg)
+	reload := func() error { return rl.Reload() }
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -151,6 +196,10 @@ func main() {
 			Token:          cfg.AdminToken,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -160,7 +209,14 @@ func main() {
 		}
 	}()
 	go func() {
-		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if cfg.AdminTLSConfigured() {
+			log.Printf("egressguard: admin listening on %s (TLS)", cfg.AdminAddr)
+			err = adminSrv.ListenAndServeTLS(cfg.AdminTLSCert, cfg.AdminTLSKey)
+		} else {
+			err = adminSrv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("egressguard: admin: %v", err)
 		}
 	}()
@@ -202,10 +258,99 @@ func adminOrigins(addr string) []string {
 	}
 }
 
-// runVault implements "egressguard vault set|list".
+// loadForCLI applies the env-only escape hatches exactly like the server
+// boot path, then loads and validates the document. It returns the config
+// and a fatalf-style error string ("" on success) so validate/explain can
+// report precisely what the server would refuse — without starting it.
+func loadForCLI(cfgPath string) (*config.Config, string) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, fmt.Sprintf("config: %v", err)
+	}
+	if os.Getenv("EGRESS_INSECURE_ALLOW_OPEN_ADMIN") == "true" {
+		cfg.InsecureAllowOpenAdmin = true
+	}
+	if os.Getenv("EGRESS_MTLS_INSECURE_ALLOW_DISABLED") == "true" {
+		cfg.MTLS.InsecureAllowDisabled = true
+	}
+	cfg.AdminTLSCert = os.Getenv("EGRESS_ADMIN_TLS_CERT")
+	cfg.AdminTLSKey = os.Getenv("EGRESS_ADMIN_TLS_KEY")
+	if err := cfg.ValidateStartup(); err != nil {
+		return nil, err.Error()
+	}
+	return cfg, ""
+}
+
+// runValidate implements "egressguard validate -config PATH": parse and
+// validate exactly like a boot, then report. Exit 0 = the server would
+// start; exit 1 = it would refuse, with the refusal reason.
+func runValidate(preCfg string, args []string) {
+	fs := flag.NewFlagSet("validate", flag.ExitOnError)
+	def := "configs/config.json"
+	if preCfg != "" {
+		def = preCfg
+	}
+	cfgFlag := fs.String("config", def, "config path")
+	_ = fs.Parse(args)
+	if _, msg := loadForCLI(*cfgFlag); msg != "" {
+		fmt.Fprintln(os.Stderr, "invalid:", msg)
+		os.Exit(1)
+	}
+	fmt.Printf("ok: %s is valid (the proxy would start with it)\n", *cfgFlag)
+}
+
+// runExplain implements "egressguard explain -config PATH -agent A -host H
+// [-port N] [-method M]": why would this request be allowed or denied?
+// Exit 0 = allowed (prints the matching rule), 1 = denied, 2 = usage/config error.
+func runExplain(preCfg string, args []string) {
+	fs := flag.NewFlagSet("explain", flag.ExitOnError)
+	def := "configs/config.json"
+	if preCfg != "" {
+		def = preCfg
+	}
+	cfgFlag := fs.String("config", def, "config path")
+	agentFlag := fs.String("agent", "", "agent name")
+	hostFlag := fs.String("host", "", "destination host")
+	portFlag := fs.Int("port", 443, "destination port")
+	methodFlag := fs.String("method", "GET", "HTTP method")
+	_ = fs.Parse(args)
+	if *agentFlag == "" || *hostFlag == "" {
+		fmt.Fprintln(os.Stderr, "explain: -agent and -host are required")
+		os.Exit(2)
+	}
+	cfg, msg := loadForCLI(*cfgFlag)
+	if msg != "" {
+		fmt.Fprintln(os.Stderr, "invalid config:", msg)
+		os.Exit(2)
+	}
+	agent, ok := cfg.Policy.AgentByName(*agentFlag)
+	if !ok {
+		fmt.Printf("denied: unknown agent %q (no such agent in policy)\n", *agentFlag)
+		os.Exit(1)
+	}
+	// Global CONNECT port gate first (same order as handleConnect).
+	portOK := false
+	for _, p := range cfg.AllowedConnectPorts {
+		if p == *portFlag {
+			portOK = true
+		}
+	}
+	if !portOK {
+		fmt.Printf("denied: port %d is not in allowed_connect_ports %v\n", *portFlag, cfg.AllowedConnectPorts)
+		os.Exit(1)
+	}
+	if rule, ok := cfg.Policy.Match(agent, *hostFlag, *portFlag, *methodFlag); ok {
+		fmt.Printf("allowed: agent %q, method %s, host %s, port %d matches rule %s\n", *agentFlag, *methodFlag, *hostFlag, *portFlag, rule.String())
+		return
+	}
+	fmt.Printf("denied: no rule of agent %q allows method %s to %s:%d\n", *agentFlag, *methodFlag, *hostFlag, *portFlag)
+	os.Exit(1)
+}
+
+// runVault implements "egressguard vault set|list|delete|rekey".
 func runVault(cfgPath string, args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: egressguard vault set|list [-config PATH] [-id ID] [-value-file F] (secret on stdin)")
+		fmt.Fprintln(os.Stderr, "usage: egressguard vault set|list|delete|rekey [-config PATH] [-id ID] [-value-file F] (secret on stdin)")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("vault "+args[0], flag.ExitOnError)
@@ -261,6 +406,20 @@ func runVault(cfgPath string, args []string) {
 			log.Fatalf("vault set: %v", err)
 		}
 		fmt.Printf("stored %s\n", *id)
+	case "delete":
+		if *id == "" {
+			log.Fatal("vault delete: -id is required")
+		}
+		// Delete on an unknown id errors (fail-closed): a typo must never
+		// look like a successful revocation. The running proxy keeps its
+		// boot-time vault copy until restart — see apply.
+		if err := vault.Delete(*id); err != nil {
+			log.Fatalf("vault delete: %v", err)
+		}
+		if err := vault.Save(cfg.Broker.VaultFile); err != nil {
+			log.Fatalf("vault delete: %v", err)
+		}
+		fmt.Printf("deleted %s\n", *id)
 	case "rekey":
 		// New master key on stdin (base64 of 32 bytes), never in argv.
 		newKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(readSecretStdin()))
@@ -295,6 +454,14 @@ func runVault(cfgPath string, args []string) {
 			_ = broker.Restore(cfg.Broker.MasterKeyFile)
 			_ = broker.Restore(cfg.Broker.VaultFile)
 			log.Fatalf("vault rekey: %v (restored from .bak)", err)
+		}
+		// The rekey is durable on disk. Remove the backups now: the old
+		// master key must not linger once rotation has succeeded.
+		if err := broker.RemoveBackup(cfg.Broker.MasterKeyFile); err != nil {
+			log.Fatalf("vault rekey: remove key backup: %v", err)
+		}
+		if err := broker.RemoveBackup(cfg.Broker.VaultFile); err != nil {
+			log.Fatalf("vault rekey: remove vault backup: %v", err)
 		}
 		fmt.Println("rekeyed")
 	default:

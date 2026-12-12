@@ -28,6 +28,13 @@ func LoadOrCreateKey(path string) ([]byte, error) {
 		if len(raw) != keyLen {
 			return nil, fmt.Errorf("broker: master key must be %d bytes, got %d", keyLen, len(raw))
 		}
+		// A pre-existing key file wider than 0600 is tightened (or refused
+		// when it cannot be): secrets must never sit world/group readable.
+		if fi, serr := os.Stat(path); serr == nil && fi.Mode().Perm()&0o077 != 0 {
+			if cerr := os.Chmod(path, 0o600); cerr != nil {
+				return nil, fmt.Errorf("broker: master key %s has mode %04o, refusing to use it un-tightened: %w", path, fi.Mode().Perm(), cerr)
+			}
+		}
 		return raw, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -58,15 +65,56 @@ func WriteKey(path string, key []byte) error {
 			return err
 		}
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, key, 0o600); err != nil {
+	return writeFileAtomicBroker(path, key, 0o600)
+}
+
+// writeFileAtomicBroker writes via a private temp file (O_CREATE|O_EXCL),
+// fsyncs file and directory, then renames. A predictable ".tmp" name is never
+// used: a pre-planted symlink in a writable dir must not redirect the write.
+func writeFileAtomicBroker(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, ".egressguard-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // seal encrypts with AES-256-GCM and returns base64(nonce||ciphertext).
-func seal(key, plaintext []byte) (string, error) {
+// aad binds the ciphertext to its context (the secret id): a ciphertext
+// copied under another id fails authentication instead of resolving to the
+// wrong secret.
+func seal(key, plaintext, aad []byte) (string, error) {
+	if len(key) != keyLen {
+		return "", fmt.Errorf("broker: master key must be %d bytes, got %d", keyLen, len(key))
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -79,12 +127,15 @@ func seal(key, plaintext []byte) (string, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	out := gcm.Seal(nil, nonce, plaintext, nil)
+	out := gcm.Seal(nil, nonce, plaintext, aad)
 	return base64.StdEncoding.EncodeToString(append(nonce, out...)), nil
 }
 
 // open reverses seal.
-func open(key []byte, encoded string) ([]byte, error) {
+func open(key []byte, encoded string, aad []byte) ([]byte, error) {
+	if len(key) != keyLen {
+		return nil, fmt.Errorf("broker: master key must be %d bytes, got %d", keyLen, len(key))
+	}
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("broker: decode secret: %w", err)
@@ -101,9 +152,18 @@ func open(key []byte, encoded string) ([]byte, error) {
 		return nil, errors.New("broker: ciphertext too short")
 	}
 	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
-	pt, err := gcm.Open(nil, nonce, ct, nil)
+	pt, err := gcm.Open(nil, nonce, ct, aad)
 	if err != nil {
 		return nil, fmt.Errorf("broker: decrypt secret: %w", err)
 	}
 	return pt, nil
 }
+
+func secretAAD(id string) []byte {
+	aad := make([]byte, 0, len(vaultAADPrefix)+len(id))
+	aad = append(aad, vaultAADPrefix...)
+	aad = append(aad, id...)
+	return aad
+}
+
+const vaultAADPrefix = "egressguard-vault-v1\x00"

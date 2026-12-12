@@ -135,7 +135,8 @@ func TestSafeName(t *testing.T) {
 	cases := map[string]string{
 		"demo-agent": "demo-agent",
 		"a/b":        "a_b",
-		"..":         "..",
+		"..":         "_",
+		".":          "_",
 		"":           "_",
 		"weird name": "weird_name",
 	}

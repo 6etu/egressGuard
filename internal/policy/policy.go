@@ -5,13 +5,15 @@
 package policy
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+	"unsafe"
 )
 
 // agentNameRe is the single rule for agent identifiers (also used by certcache
@@ -45,20 +47,50 @@ type Set struct {
 
 // AgentByToken resolves the write-only token presented by the sandbox.
 func (s *Set) AgentByToken(tok string) (*Agent, bool) {
-	if tok == "" {
+	if tok == "" || s == nil {
+		return nil, false
+	}
+	var found *Agent
+	for i := range s.Agents {
+		// Scan every agent (no early return) and compare fixed-length digests
+		// so neither token length nor position leaks through timing.
+		if subtleCompare(s.Agents[i].Token, tok) {
+			found = &s.Agents[i]
+		}
+	}
+	return found, found != nil
+}
+
+// AgentByName resolves an agent by its (non-secret) name.
+func (s *Set) AgentByName(name string) (*Agent, bool) {
+	if s == nil || name == "" {
 		return nil, false
 	}
 	for i := range s.Agents {
-		if subtleCompare(s.Agents[i].Token, tok) {
+		if s.Agents[i].Name == name {
 			return &s.Agents[i], true
 		}
 	}
 	return nil, false
 }
 
-// subtleCompare is a constant-time string comparison for tokens.
+// subtleCompare is a constant-time string comparison for tokens. Inputs are
+// hashed to fixed-length digests first, so the comparison itself never
+// short-circuits on differing lengths.
 func subtleCompare(a, b string) bool {
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	da := sha256.Sum256(unsafeStringBytes(a))
+	db := sha256.Sum256(unsafeStringBytes(b))
+	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
+}
+
+// unsafeStringBytes returns the bytes of s without allocating a copy. The
+// caller must not mutate the result and must not retain it beyond s's
+// lifetime; sha256 hashing satisfies both (read-only, immediate).
+func unsafeStringBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
 // Match returns the first rule allowing host:port:method for agent.
@@ -86,18 +118,100 @@ func (s *Set) Match(agent *Agent, host string, port int, method string) (*Rule, 
 	return nil, false
 }
 
-func normalizeHost(h string) string {
-	h = strings.ToLower(strings.TrimSpace(h))
-	if i := strings.LastIndex(h, ":"); i >= 0 && !strings.Contains(h, "]") {
-		// strip a trailing :port that survived CONNECT parsing
-		if _, err := strconv.Atoi(h[i+1:]); err == nil {
-			h = h[:i]
+// isCanonicalHost reports whether h needs no normalisation at all: ASCII
+// lowercase, no trailing dot, no brackets, no colon (port or IPv6 syntax),
+// and not an IP literal (which the slow path would canonicalise via
+// ParseAddr, e.g. collapsing leading zeros or unmapping). Any of those
+// characters simply routes to the existing slow path unchanged.
+func isCanonicalHost(h string) bool {
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c >= 0x80 || (c >= 'A' && c <= 'Z') || c == ':' || c == '[' || c == ']' {
+			return false
 		}
 	}
-	return strings.TrimSuffix(h, ".")
+	if len(h) > 0 && h[len(h)-1] == '.' {
+		return false
+	}
+	// IP literals must stay on the slow path (canonicalisation); a host made
+	// only of digits and dots (or hex digits/colons, already excluded) could
+	// be an IPv4 literal, so defer to ParseAddr via the slow path.
+	allDigitDot := true
+	for i := 0; i < len(h); i++ {
+		if (h[i] < '0' || h[i] > '9') && h[i] != '.' {
+			allDigitDot = false
+			break
+		}
+	}
+	if allDigitDot {
+		return false
+	}
+	return true
+}
+
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return ""
+	}
+	// Fast path: already lowercase ASCII host without port/brackets/trailing
+	// dot and not an IP literal. strings.ToLower below allocates even when the
+	// input is already lowercase; the hot path (CONNECT authority) is all
+	// lowercase, so skip the allocation while preserving semantics exactly.
+	if isCanonicalHost(h) {
+		return h
+	}
+	h = strings.ToLower(h)
+	if h == "" {
+		return ""
+	}
+	// Canonicalise IP literals (incl. IPv6 zone-free forms) so textual
+	// variants of the same address compare equal, and never let the
+	// ":port" heuristic below mangle an IPv6 literal. The canonical form is
+	// returned directly: re-trimming it could turn "::0" into "::" (a
+	// different address), which FuzzNormalizeHost caught.
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().String()
+	}
+	if parsed, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
+		return parsed.Unmap().String()
+	}
+	// Strip a trailing :port only when the whole value parses as host:port.
+	// A bare IPv6 literal that failed to parse above (e.g. with a zone ID)
+	// is returned untouched rather than truncated.
+	// Loop to a fixed point: trimming a trailing dot can expose trailing
+	// space ("0 ." -> "0 ") or a new IPv6 literal ("::0." -> "::0"), so a
+	// single pass is not enough. Each pass re-canonicalises an IP literal
+	// and returns it immediately: re-trimming a canonical IP could turn
+	// "::0" into "::" (a different address), which FuzzNormalizeHost
+	// caught. Convergence is proven by its idempotence assertion.
+	for {
+		prev := h
+		h = strings.TrimSpace(h)
+		if hh, _, err := net.SplitHostPort(h); err == nil {
+			h = hh
+		}
+		for strings.HasSuffix(h, ".") {
+			h = strings.TrimSuffix(h, ".")
+		}
+		if ip, err := netip.ParseAddr(h); err == nil {
+			return ip.Unmap().String()
+		}
+		if ip, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
+			return ip.Unmap().String()
+		}
+		if h == prev {
+			return h
+		}
+	}
 }
 
 func matchAnyDomain(domains []string, host string) bool {
+	// host is already normalised by Match (normalizeHost). The former
+	// ParseAddr re-canonicalisation here only mattered if a caller handed
+	// Match an IPv6 host in a non-canonical form, but normalizeHost already
+	// canonicalises IP literals, so this parse was redundant work on every
+	// call. Domains are compared as normalised strings below.
 	for _, d := range domains {
 		d = normalizeHost(d)
 		switch {
@@ -105,9 +219,18 @@ func matchAnyDomain(domains []string, host string) bool {
 			continue
 		case strings.HasPrefix(d, "*."):
 			suffix := d[1:] // ".example.com"
-			if host != strings.TrimPrefix(suffix, ".") && strings.HasSuffix(host, suffix) {
-				return true
+			if host == "" || host == strings.TrimPrefix(suffix, ".") {
+				continue
 			}
+			if !strings.HasSuffix(host, suffix) {
+				continue
+			}
+			prefix := strings.TrimSuffix(host, suffix)
+			// Require at least one non-empty label before the suffix.
+			if prefix == "" || strings.HasPrefix(prefix, ".") || strings.HasSuffix(prefix, ".") || strings.Contains(prefix, "..") {
+				continue
+			}
+			return true
 		case d == host:
 			return true
 		}
@@ -172,6 +295,9 @@ func (s *Set) Validate() error {
 				if strings.Contains(d, "://") || strings.Contains(d, "/") {
 					return fmt.Errorf("agent %q domain %q must be a bare host or *.suffix", a.Name, d)
 				}
+				if !validPolicyDomain(d) {
+					return fmt.Errorf("agent %q domain %q must be a bare host or *.suffix with non-empty labels (no port, no lone *)", a.Name, d)
+				}
 			}
 			for _, p := range r.Ports {
 				if p <= 0 || p > 65535 {
@@ -214,6 +340,40 @@ func (r *Rule) String() string {
 		strings.Join(sortedDomains(r), ","),
 		strings.Join(ports, ","),
 		strings.Join(methods, ","))
+}
+
+// validPolicyDomain accepts a bare host or "*.suffix" for a rule. It rejects
+// lone "*", ports, empty labels and over-long names so a malformed rule is
+// refused at load instead of failing open at match time.
+func validPolicyDomain(d string) bool {
+	d = strings.TrimSpace(d)
+	if d == "" || len(d) > 253 || strings.ContainsAny(d, " \t\r\n") {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(d), ".")
+	if strings.HasPrefix(host, "*.") {
+		host = host[2:]
+		if host == "*" || strings.Contains(host, "*") {
+			return false
+		}
+	} else if strings.Contains(host, "*") {
+		return false
+	}
+	if host == "" || strings.HasPrefix(host, ".") {
+		return false
+	}
+	// IPv6 literals are single hosts, never wildcards. Anything else with a
+	// colon is a host:port smuggled into a domain and is refused.
+	if strings.Contains(host, ":") {
+		_, err := netip.ParseAddr(strings.Trim(host, "[]"))
+		return err == nil
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+	}
+	return true
 }
 
 // isIPLiteral reports whether host is an IP address, used by the dialer and

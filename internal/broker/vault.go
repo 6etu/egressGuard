@@ -13,8 +13,8 @@ import (
 //
 //	{"version":1,"secrets":{"<id>":"base64(nonce||ciphertext)"}}
 type Vault struct {
-	Version int                 `json:"version"`
-	Secrets map[string]string   `json:"secrets"`
+	Version int               `json:"version"`
+	Secrets map[string]string `json:"secrets"`
 }
 
 // LoadVault reads the vault, returning an empty vault when the file is absent.
@@ -30,6 +30,10 @@ func LoadVault(path string) (*Vault, error) {
 	if err := json.Unmarshal(raw, v); err != nil {
 		return nil, fmt.Errorf("broker: parse vault %s: %w", path, err)
 	}
+	if v.Version != 0 && v.Version != 1 {
+		return nil, fmt.Errorf("broker: vault %s has unsupported version %d", path, v.Version)
+	}
+	v.Version = 1
 	if v.Secrets == nil {
 		v.Secrets = map[string]string{}
 	}
@@ -47,11 +51,7 @@ func (v *Vault) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomicBroker(path, raw, 0o600)
 }
 
 // Put encrypts and stores a secret under id.
@@ -59,7 +59,7 @@ func (v *Vault) Put(key []byte, id, secret string) error {
 	if id == "" {
 		return errors.New("broker: empty secret id")
 	}
-	enc, err := seal(key, []byte(secret))
+	enc, err := seal(key, []byte(secret), secretAAD(id))
 	if err != nil {
 		return err
 	}
@@ -73,7 +73,7 @@ func (v *Vault) Get(key []byte, id string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("broker: unknown secret id %q", id)
 	}
-	pt, err := open(key, enc)
+	pt, err := open(key, enc, secretAAD(id))
 	if err != nil {
 		return "", err
 	}
@@ -86,11 +86,11 @@ func (v *Vault) Get(key []byte, id string) (string, error) {
 func (v *Vault) Rekey(oldKey, newKey []byte) error {
 	ns := make(map[string]string, len(v.Secrets))
 	for id, enc := range v.Secrets {
-		pt, err := open(oldKey, enc)
+		pt, err := open(oldKey, enc, secretAAD(id))
 		if err != nil {
 			return fmt.Errorf("broker: rekey secret %q: %w", id, err)
 		}
-		enc2, err := seal(newKey, pt)
+		enc2, err := seal(newKey, pt, secretAAD(id))
 		if err != nil {
 			return fmt.Errorf("broker: rekey secret %q: %w", id, err)
 		}
@@ -110,7 +110,7 @@ func Backup(path string) error {
 		}
 		return err
 	}
-	return os.WriteFile(path+".bak", raw, 0o600)
+	return writeFileAtomicBroker(path+".bak", raw, 0o600)
 }
 
 // Restore replaces path with its backup (path+".bak"). No-op if no backup exists.
@@ -123,10 +123,33 @@ func Restore(path string) error {
 		}
 		return err
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := writeFileAtomicBroker(path, raw, 0o600); err != nil {
 		return err
 	}
 	_ = os.Remove(bak)
+	return nil
+}
+
+// Delete removes a secret. Deleting an unknown id is an error so an operator
+// typo cannot silently look like a successful revocation.
+func (v *Vault) Delete(id string) error {
+	if id == "" {
+		return errors.New("broker: empty secret id")
+	}
+	if _, ok := v.Secrets[id]; !ok {
+		return fmt.Errorf("broker: unknown secret id %q", id)
+	}
+	delete(v.Secrets, id)
+	return nil
+}
+
+// RemoveBackup deletes path+".bak" if present. Callers invoke it only after
+// a rekey has been verified end to end: leaving the old master key on disk
+// would void the rotation.
+func RemoveBackup(path string) error {
+	if err := os.Remove(path + ".bak"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 

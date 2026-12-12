@@ -33,15 +33,15 @@ func newMTLSProxy(t *testing.T, upPort int) (*httptest.Server, *x509.CertPool, s
 	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ListenAddr:             "127.0.0.1:0",
-		AdminAddr:              "127.0.0.1:0",
-		CAFile:                 filepath.Join(dir, "ca.pem"),
-		AllowedConnectPorts:    []int{443, upPort},
-		MaxBodyBytes:           1 << 20,
-		UpstreamTimeoutSeconds: 5,
-		AllowPrivateNetworks:   true,
+		ListenAddr:                 "127.0.0.1:0",
+		AdminAddr:                  "127.0.0.1:0",
+		CAFile:                     filepath.Join(dir, "ca.pem"),
+		AllowedConnectPorts:        []int{443, upPort},
+		MaxBodyBytes:               1 << 20,
+		UpstreamTimeoutSeconds:     5,
+		AllowPrivateNetworks:       true,
 		UpstreamInsecureSkipVerify: true,
-		MTLS: config.MTLSConfig{Required: true},
+		MTLS:                       config.MTLSConfig{Required: true},
 		Policy: policy.Set{Agents: []policy.Agent{
 			{Name: "agent-a", Token: mtlsTokenA, Rules: []policy.Rule{{
 				Domains: []string{"127.0.0.1"}, Ports: []int{443, upPort}, Methods: []string{"GET"},

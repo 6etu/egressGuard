@@ -76,10 +76,20 @@ func New(caFile string, maxEntries int, ttl time.Duration) (*Cache, error) {
 	}
 	c := &Cache{leaves: map[string]*leaf{}, clients: map[string]*leaf{}, clientPrev: map[string]prevClientKey{}, max: maxEntries, ttl: ttl}
 	if caFile != "" {
-		if err := c.load(caFile); err == nil {
+		err := c.load(caFile)
+		if err == nil {
 			return c, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
+		}
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("load CA %s: %w", caFile, err)
+		}
+		// ErrNotExist from load means the cert file itself is absent. Only
+		// generate a fresh root when BOTH files are absent: if the cert is
+		// missing but the key exists, or vice versa, the deployment is
+		// broken and must fail closed instead of silently minting a new
+		// trust root that sandboxes will not trust (or worse, will).
+		if _, serr := os.Stat(caKeyPath(caFile)); serr == nil {
+			return nil, fmt.Errorf("load CA %s: certificate missing but key file %s exists: refusing to regenerate a trust root over an orphaned key", caFile, caKeyPath(caFile))
 		}
 		if err := c.generate(); err != nil {
 			return nil, err
@@ -113,6 +123,7 @@ func (c *Cache) generate() error {
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
+		MaxPathLenZero:        true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -132,6 +143,17 @@ func (c *Cache) load(path string) error {
 	if err != nil {
 		return err
 	}
+	keyPath := caKeyPath(path)
+	kb, err := os.ReadFile(keyPath)
+	if err != nil {
+		return err
+	}
+	// Tighten a pre-existing key file wider than 0600; refuse if possible.
+	if fi, serr := os.Stat(keyPath); serr == nil && fi.Mode().Perm()&0o077 != 0 {
+		if cerr := os.Chmod(keyPath, 0o600); cerr != nil {
+			return fmt.Errorf("CA key %s has mode %04o and cannot be tightened: %w", keyPath, fi.Mode().Perm(), cerr)
+		}
+	}
 	// Deployments created before the cert/key split persisted the public cert
 	// as 0600, which the lower-privileged sandbox uid cannot read. Widen it
 	// best-effort: a read-only CA mount must not stop the proxy from booting,
@@ -139,18 +161,20 @@ func (c *Cache) load(path string) error {
 	if fi, statErr := os.Stat(path); statErr == nil && fi.Mode().Perm()&0o044 == 0 {
 		_ = os.Chmod(path, 0o644)
 	}
-	c.caPEM = raw
 	der, _ := pem.Decode(raw)
-	if der == nil {
-		return fmt.Errorf("no PEM block in %s", path)
+	if der == nil || der.Type != "CERTIFICATE" {
+		return fmt.Errorf("no CERTIFICATE PEM block in %s", path)
 	}
 	ca, err := x509.ParseCertificate(der.Bytes)
 	if err != nil {
 		return err
 	}
-	kb, err := os.ReadFile(caKeyPath(path))
-	if err != nil {
-		return err
+	if !ca.IsCA || !ca.BasicConstraintsValid {
+		return fmt.Errorf("%s is not a CA certificate (IsCA/BasicConstraints)", path)
+	}
+	now := time.Now()
+	if now.Before(ca.NotBefore) || now.After(ca.NotAfter) {
+		return fmt.Errorf("CA certificate in %s is outside its validity window (%s..%s)", path, ca.NotBefore, ca.NotAfter)
 	}
 	kd, _ := pem.Decode(kb)
 	if kd == nil {
@@ -160,7 +184,27 @@ func (c *Cache) load(path string) error {
 	if err != nil {
 		return err
 	}
+	// Fail closed unless cert and key actually pair: sign a probe and verify.
+	probe, perr := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "egressguard-ca-probe"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(time.Minute),
+	}, ca, &k.PublicKey, k)
+	if perr != nil {
+		return fmt.Errorf("CA key in %s does not pair with certificate (sign failed): %w", keyPath, perr)
+	}
+	probeCert, perr := x509.ParseCertificate(probe)
+	if perr != nil {
+		return fmt.Errorf("CA probe parse: %w", perr)
+	}
+	if serr := probeCert.CheckSignatureFrom(ca); serr != nil {
+		return fmt.Errorf("CA key in %s does not match certificate in %s: %w", keyPath, path, serr)
+	}
 	c.ca, c.caKey = ca, k
+	// Publish only the certificate block, never the raw file: a historic
+	// combined cert+key file must not leak the key into agent directories.
+	c.caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der.Bytes})
 	return nil
 }
 
@@ -179,12 +223,14 @@ func (c *Cache) persist(caFile string) error {
 		return err
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDer})
-	if err := os.WriteFile(caKeyPath(caFile), keyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(caKeyPath(caFile), keyPEM, 0o600); err != nil {
 		return err
 	}
 	// The certificate is public by definition (it is the trust root the
-	// sandbox installs); only the key is secret.
-	return os.WriteFile(caFile, c.caPEM, 0o644)
+	// sandbox installs); only the key is secret. Key first, then cert: a
+	// crash between the two leaves an orphaned key, which New() refuses to
+	// paper over with a silent regeneration.
+	return writeFileAtomic(caFile, c.caPEM, 0o644)
 }
 
 // CAPool returns the trust root to hand to the sandbox (ca-certificates).
@@ -479,10 +525,12 @@ func safeName(s string) string {
 			b.WriteByte('_')
 		}
 	}
-	if b.Len() == 0 {
+	out := b.String()
+	// "." and ".." (or dot-only) must never become a path segment.
+	if out == "" || strings.Trim(out, ".") == "" {
 		return "_"
 	}
-	return b.String()
+	return out
 }
 
 func (c *Cache) leafFor(host string) (*tls.Certificate, error) {

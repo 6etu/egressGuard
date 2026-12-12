@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,12 +23,18 @@ type Reloader struct {
 	OnLoad   func(*Config) error
 	OnReject func(error)
 
-	watcher *fsnotify.Watcher
-	signals <-chan os.Signal
-	done    chan struct{}
-	once    sync.Once
-	mu      sync.Mutex
-	timer   *time.Timer
+	watcher  *fsnotify.Watcher
+	signals  <-chan os.Signal
+	done     chan struct{}
+	once     sync.Once
+	onLoadMu sync.Mutex
+	timer    *time.Timer
+	// reloadMu serializes Reload: fsnotify, SIGHUP and the admin POST can race,
+	// and two applies interleaving would be a torn policy swap. baseline is the
+	// last document actually applied; SeedBaseline installs the boot document so
+	// the very first reload is already checked against it.
+	reloadMu sync.Mutex
+	baseline *Config
 }
 
 // NewReloader watches the directory containing path (so atomic renames are
@@ -97,30 +104,96 @@ func (r *Reloader) loop() {
 }
 
 func (r *Reloader) schedule() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.onLoadMu.Lock()
+	defer r.onLoadMu.Unlock()
 	if r.timer != nil {
 		return
 	}
 	r.timer = time.AfterFunc(250*time.Millisecond, func() {
-		r.mu.Lock()
+		r.onLoadMu.Lock()
 		r.timer = nil
-		r.mu.Unlock()
+		r.onLoadMu.Unlock()
 		_ = r.Reload()
 	})
 }
 
-// Reload validates and applies the document once. It returns the error instead
-// of applying a partial policy.
+// Reload validates and applies the document once. Calls are serialized
+// (fsnotify, SIGHUP and the admin POST race otherwise). Only policy and
+// detect are reloadable: if any other field differs from the baseline, the
+// whole reload is refused with an error naming the field — never silently
+// ignored while the running process keeps the old value. On refusal the
+// running policy is untouched and OnReject is called (fail-closed).
 func (r *Reloader) Reload() error {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
 	cfg, err := Load(r.Path)
 	if err != nil {
 		r.reject(err)
 		return err
 	}
+	if r.baseline != nil {
+		if err := checkReloadable(r.baseline, cfg); err != nil {
+			r.reject(err)
+			return err
+		}
+	}
 	if r.OnLoad != nil {
 		if err := r.OnLoad(cfg); err != nil {
 			r.reject(err)
+			return err
+		}
+	}
+	r.baseline = cfg
+	return nil
+}
+
+// SeedBaseline installs the boot document as the reload baseline, so the
+// first Reload is already refused if it changes a non-reloadable field.
+// Call before Start, or before the first explicit Reload.
+func (r *Reloader) SeedBaseline(c *Config) {
+	r.reloadMu.Lock()
+	r.baseline = c
+	r.reloadMu.Unlock()
+}
+
+// Baseline returns the last applied document, or nil before any apply.
+func (r *Reloader) Baseline() *Config {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+	return r.baseline
+}
+
+// checkReloadable refuses any change outside policy and detect. The compare
+// is by value on the JSON-carried fields, so an unchanged file (or one that
+// only touches policy/detect) always passes.
+func checkReloadable(old, next *Config) error {
+	same := func(field string, a, b any) error {
+		aj, _ := json.Marshal(a)
+		bj, _ := json.Marshal(b)
+		if string(aj) == string(bj) {
+			return nil
+		}
+		return fmt.Errorf("reload refused: %q is not reloadable (restart the process to change it)", field)
+	}
+	checks := []struct {
+		field string
+		a, b  any
+	}{
+		{"listen_addr", old.ListenAddr, next.ListenAddr},
+		{"admin_addr", old.AdminAddr, next.AdminAddr},
+		{"admin_token", old.AdminToken, next.AdminToken},
+		{"ca_file", old.CAFile, next.CAFile},
+		{"allowed_connect_ports", old.AllowedConnectPorts, next.AllowedConnectPorts},
+		{"max_body_bytes", old.MaxBodyBytes, next.MaxBodyBytes},
+		{"upstream_timeout_seconds", old.UpstreamTimeoutSeconds, next.UpstreamTimeoutSeconds},
+		{"allow_private_networks", old.AllowPrivateNetworks, next.AllowPrivateNetworks},
+		{"upstream_insecure_skip_verify", old.UpstreamInsecureSkipVerify, next.UpstreamInsecureSkipVerify},
+		{"mtls", old.MTLS, next.MTLS},
+		{"audit", old.Audit, next.Audit},
+		{"broker", old.Broker, next.Broker},
+	}
+	for _, c := range checks {
+		if err := same(c.field, c.a, c.b); err != nil {
 			return err
 		}
 	}

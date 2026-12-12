@@ -15,6 +15,7 @@ func TestPersistWriteReload(t *testing.T) {
 	path := filepath.Join(dir, "audit.jsonl")
 	var buf bytes.Buffer
 	l := New(&buf)
+	defer l.Close()
 	if err := l.EnablePersistence(path, 0, 0, false); err != nil {
 		t.Fatalf("EnablePersistence: %v", err)
 	}
@@ -39,6 +40,7 @@ func TestPersistRotation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
 	l := New(io.Discard)
+	defer l.Close()
 	// Tiny max so the second entry triggers a rotation.
 	if err := l.EnablePersistence(path, 10, 2, false); err != nil {
 		t.Fatalf("EnablePersistence: %v", err)
@@ -55,6 +57,7 @@ func TestPersistNoSecretOrClearQuery(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
 	l := New(io.Discard)
+	defer l.Close()
 	if err := l.EnablePersistence(path, 0, 0, true); err != nil {
 		t.Fatalf("EnablePersistence: %v", err)
 	}

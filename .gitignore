@@ -4,3 +4,7 @@
 *.test
 /data/
 *.log
+# throwaway demo TLS / scratch artifacts
+/tmp/
+deploy/compose/tls/*.key
+*~
