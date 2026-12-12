@@ -53,7 +53,9 @@ jobs:
       # v1.1.4 — latest golang.org/x/vuln release at hardening time
       # (api.github.com GET /repos/golang/vuln/releases/latest).
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        # v1.11.0+ required under Go 1.27.5: v1.1.4 vendors x/tools v0.29.0
+        # whose SSA builder panics on the 1.27.5 ast (CI-proven, PR #14).
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       # v2.30.0 — latest securego/gosec release (api.github.com …/releases/latest).
       # Exclusions mirror .golangci.yml exactly (incl. its documented
       # baseline of pre-existing findings — see the file header). The
