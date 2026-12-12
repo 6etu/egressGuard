@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,6 +61,16 @@ type Proxy struct {
 	m         *Metrics
 	broker    *broker.Broker
 	renewStop func()
+
+	// strictAuditBaseline is the PersistenceFailures() value captured when
+	// strict mode was activated in New. The tunnel guard trips when the
+	// counter has moved past this baseline — i.e. at least one persisted
+	// write failed SINCE strict mode went live. Capturing it at activation
+	// (not per tunnel) means a tunnel opened after the breakage is refused
+	// too, instead of blessing the degraded state as its own baseline.
+	// Meaningful only when strictAudit is true.
+	strictAudit         bool
+	strictAuditBaseline int64
 }
 
 // Close stops background workers (the mTLS client-certificate renewer). It is
@@ -78,6 +89,21 @@ var (
 	errBodyTooLarge = errors.New("request body exceeds max_body_bytes")
 	errEchoDetected = errors.New("upstream response echoed a secret or placeholder")
 )
+
+// handlerErr renders a transport/provider error for the audit log without
+// ever embedding the request URL: url.Error values carry the substituted
+// query string, which may contain a real secret. Only a fixed label plus the
+// error type is recorded, never the message.
+func handlerErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return "upstream error (" + ue.Op + ")"
+	}
+	return "request failed"
+}
 
 // New builds a proxy. It fails (returns error) rather than starting with a
 // half-applied configuration.
@@ -104,6 +130,16 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 		if err := p.log.EnablePersistence(cfg.Audit.PersistFile, cfg.Audit.PersistMaxBytes, cfg.Audit.PersistMaxFiles, cfg.Audit.PersistAllow); err != nil {
 			return nil, fmt.Errorf("audit persist: %w", err)
 		}
+		// Strict audit (P1-13 wiring): persistence is configured, so audit
+		// failures must fail closed. There is no config knob for this (and
+		// this lot may not touch internal/config), so strict mode activates
+		// exactly when a PersistFile is set — the safe default: whoever
+		// asked for a durable audit trail asked for audit-or-die semantics.
+		// The baseline is captured NOW, before any request is served, so the
+		// tunnel guard trips on the first failure observed after boot.
+		p.log.SetStrictPersistence(true)
+		p.strictAudit = true
+		p.strictAuditBaseline = p.log.PersistenceFailures()
 	}
 	// Mutual TLS: mint and publish a client certificate for every agent so the
 	// sandbox can present it on CONNECT. Fail-closed at boot: if a client cert
@@ -128,7 +164,8 @@ func New(cfg *config.Config, logw io.Writer) (*Proxy, error) {
 			return out
 		}, func(err error) {
 			p.m.FailClosed.Add(1)
-			p.log.Log(audit.Entry{Verdict: "fail_closed", Err: "mtls: renew client cert: " + err.Error()})
+			p.m.Inc("", "fail_closed")
+			p.log.Log(audit.Entry{Verdict: "fail_closed", Err: "mtls: renew client cert"})
 		})
 	}
 	p.transport = &http.Transport{
@@ -168,8 +205,9 @@ func (p *Proxy) SetPolicy(s *policy.Set) {
 		dir := clientDir(p.cfg)
 		for _, a := range s.Agents {
 			if _, _, err := p.certs.PersistClientCert(dir, a.Name); err != nil {
+				p.m.Inc(a.Name, "fail_closed")
 				p.log.Log(audit.Entry{Verdict: "fail_closed",
-					Err: "mtls: persist client cert for agent " + a.Name + ": " + err.Error()})
+					Err: "mtls: persist client cert for agent " + a.Name})
 			}
 		}
 	}
@@ -257,20 +295,32 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// authenticated, so there is no safe policy to apply.
 	p.m.Requests.Add(1)
 	p.m.Denied.Add(1)
+	clearAgent := r.Header.Get(agentHeader)
+	p.m.Inc(clearAgent, "deny_cleartext")
 	p.log.Log(audit.Entry{
-		Agent:   r.Header.Get(agentHeader),
-		Method:  r.Method,
-		Host:    r.Host,
+		Agent:       clearAgent,
+		Method:      r.Method,
+		Host:        r.Host,
 		Path:        r.URL.Path,
 		QuerySHA256: querySHA256(r.URL.RawQuery),
 		Verdict:     "deny_cleartext",
-		Err:     "cleartext HTTP refused; use HTTPS via CONNECT",
+		Err:         "cleartext HTTP refused; use HTTPS via CONNECT",
 	})
 	http.Error(w, "cleartext HTTP is not permitted; use HTTPS through CONNECT", http.StatusBadRequest)
 }
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	// Refuse authority forms that hide the real destination (userinfo,
+	// absolute-URI) explicitly instead of relying on parser quirks.
+	if strings.Contains(r.Host, "@") || strings.Contains(r.Host, "://") {
+		p.m.Requests.Add(1)
+		p.m.Denied.Add(1)
+		p.m.Inc("", "deny_no_rule")
+		p.log.Log(audit.Entry{Host: r.Host, Verdict: "deny_no_rule", Err: "CONNECT authority must be a bare host:port", DurationMS: time.Since(start).Milliseconds()})
+		http.Error(w, "invalid CONNECT authority", http.StatusBadRequest)
+		return
+	}
 	host, port := splitHostPort(r.Host, 443)
 	agentName := ""
 
@@ -303,6 +353,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	conn, brw, err := hj.Hijack()
 	if err != nil {
 		p.m.FailClosed.Add(1)
+		p.m.Inc(agentName, "fail_closed")
 		return
 	}
 	// Close through the TLS layer once it exists: closing the raw TCP conn
@@ -321,16 +372,19 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := brw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		p.m.FailClosed.Add(1)
+		p.m.Inc(agentName, "fail_closed")
 		return
 	}
 	if err := brw.Flush(); err != nil {
 		p.m.FailClosed.Add(1)
+		p.m.Inc(agentName, "fail_closed")
 		return
 	}
 
 	tlsCfg, err := p.certs.ServerConfigFor(host, p.cfg.MTLS.Required)
 	if err != nil {
 		p.m.FailClosed.Add(1)
+		p.m.Inc(agentName, "fail_closed")
 		p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
 			Err: "leaf certificate generation failed", DurationMS: time.Since(start).Milliseconds()})
 		return
@@ -371,17 +425,18 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	_ = conn.SetDeadline(time.Now().Add(p.cfg.Timeout()))
 	if err := tconn.HandshakeContext(context.Background()); err != nil {
 		p.m.FailClosed.Add(1)
+		p.m.Inc(agentName, "fail_closed")
 		reason := "TLS handshake with sandbox failed"
 		if p.cfg.MTLS.Required {
 			reason = "mTLS handshake with sandbox failed"
 		}
 		p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
-			Err: reason + ": " + err.Error(), DurationMS: time.Since(start).Milliseconds()})
+			Err: reason, DurationMS: time.Since(start).Milliseconds()})
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	br := bufio.NewReader(tconn)
+	br := bufio.NewReader(io.LimitReader(tconn, 1<<20)) // bound request head (slowloris)
 	for {
 		// Bound the wait for the next request. ReadRequest only reads the
 		// head; the body gets its own deadline below.
@@ -394,19 +449,56 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			// otherwise a rejected tunnel looks like a healthy idle close.
 			if !errors.Is(err, io.EOF) {
 				p.m.FailClosed.Add(1)
+				p.m.Inc(agentName, "fail_closed")
 				p.log.Log(audit.Entry{Agent: agentName, Host: host, Port: port, Verdict: "fail_closed",
-					Err: "malformed request on tunnel: " + err.Error(), DurationMS: time.Since(start).Milliseconds()})
+					Err: "malformed request on tunnel", DurationMS: time.Since(start).Milliseconds()})
 			}
 			return
 		}
 		reqStart := time.Now()
+		// A CONNECT inside an established tunnel is never an application
+		// method: refuse it outright instead of exempting it from Match.
+		if req.Method == http.MethodConnect || req.Method == http.MethodTrace {
+			p.m.Requests.Add(1)
+			p.m.Denied.Add(1)
+			p.m.Inc(agentName, "deny_no_rule")
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: host, Port: port, Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_no_rule", Err: "CONNECT/TRACE inside a tunnel is not an application method", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: method not allowed inside tunnel")
+			return
+		}
+		// Absolute-form or userinfo inside the tunnel must not smuggle a
+		// different authority past the Host check below.
+		if req.URL.Scheme != "" || req.URL.Host != "" || req.URL.Opaque != "" || strings.Contains(req.Host, "@") {
+			p.m.Requests.Add(1)
+			p.m.Denied.Add(1)
+			p.m.Inc(agentName, "deny_host_mismatch")
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: host, Port: port, Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_host_mismatch", Err: "absolute-form/userinfo request refused", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: malformed authority")
+			return
+		}
 		reqHost, reqPort := splitHostPort(req.Host, port)
-		if reqHost == "" {
-			reqHost, reqPort = host, port
+		if req.Host == "" {
+			p.m.Requests.Add(1)
+			p.m.Denied.Add(1)
+			p.m.Inc(agentName, "deny_host_mismatch")
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: host, Port: port, Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_host_mismatch", Err: "missing Host header on tunneled request", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: missing Host header")
+			return
+		}
+		// The port dialled must be the port that was verified: refuse any
+		// internal port that differs from the CONNECT port.
+		if reqPort != port {
+			p.m.Requests.Add(1)
+			p.m.Denied.Add(1)
+			p.m.Inc(agentName, "deny_host_mismatch")
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort, Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_host_mismatch", Err: "internal port differs from CONNECT port", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: port differs from CONNECT")
+			return
 		}
 		if !strings.EqualFold(reqHost, host) {
 			p.m.Requests.Add(1)
 			p.m.Denied.Add(1)
+			p.m.Inc(agentName, "deny_host_mismatch")
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
 				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_host_mismatch",
 				Err: "request host differs from CONNECT host", DurationMS: time.Since(reqStart).Milliseconds()})
@@ -414,17 +506,48 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Re-evaluate per request: the policy may have been reloaded between
-		// CONNECT and the first request.
+		// Re-evaluate per request on the *current* policy: re-resolve the
+		// agent by name so a revoked or tightened agent loses access on the
+		// very next request of an already-open tunnel.
 		set = p.pol.Load()
+		curAgent, ok := set.AgentByName(agentName)
+		if !ok {
+			p.m.Requests.Add(1)
+			p.m.Denied.Add(1)
+			p.m.Inc(agentName, "deny_unknown_agent")
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort, Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_unknown_agent", Err: "agent no longer present in current policy", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: agent revoked")
+			return
+		}
+		agent = curAgent
 		rule, ok = set.Match(agent, reqHost, reqPort, req.Method)
 		if !ok {
 			p.m.Requests.Add(1)
 			p.m.Denied.Add(1)
+			p.m.Inc(agentName, "deny_no_rule")
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
 				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_no_rule",
 				Err: "no allow rule matches method/host", DurationMS: time.Since(reqStart).Milliseconds()})
 			writeRaw(tconn, http.StatusForbidden, "forbidden: no matching egress rule")
+			return
+		}
+
+		// Strict audit (P1-13 wiring): when persistence is configured, a
+		// persisted-write failure since strict mode went live (see New for
+		// the baseline) means the durable audit trail is broken — refuse
+		// fail-closed BEFORE anything is forwarded, and close the tunnel.
+		// Placed after every policy/validation verdict above (so allowed
+		// requests are the last to be gated — denies are already refused)
+		// and before brokering/body handling, so a broken audit file can
+		// never be the reason a secret-bearing request slips through.
+		if p.strictAudit && p.log.PersistenceFailures() > p.strictAuditBaseline {
+			p.m.Requests.Add(1)
+			p.m.FailClosed.Add(1)
+			p.m.Inc(agentName, "fail_closed")
+			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
+				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed",
+				Err: "audit persistence failed", DurationMS: time.Since(reqStart).Milliseconds()})
+			writeRaw(tconn, http.StatusForbidden, "forbidden: audit persistence failed")
 			return
 		}
 
@@ -443,24 +566,29 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				p.m.Requests.Add(1)
 				p.m.FailClosed.Add(1)
+				p.m.Inc(agentName, "fail_closed")
 				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
+					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: handlerErr(err)})
 				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 				return
 			}
-			outcome, rawQuery, reqBytes, err = p.broker.Apply(context.Background(), agentName, req.Method,
+			bctx, bcancel := context.WithTimeout(context.Background(), p.cfg.Timeout())
+			outcome, rawQuery, reqBytes, err = p.broker.Apply(bctx, agentName, req.Method,
 				reqHost, req.URL.Path, rawQuery, req.Header, reqBytes)
+			bcancel()
 			if err != nil {
 				p.m.Requests.Add(1)
 				p.m.FailClosed.Add(1)
+				p.m.Inc(agentName, "fail_closed")
 				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
+					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: handlerErr(err)})
 				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 				return
 			}
 			if outcome.Denied {
 				p.m.Requests.Add(1)
 				p.m.Denied.Add(1)
+				p.m.Inc(agentName, "deny_placeholder")
 				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
 					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "deny_placeholder", Binding: outcome.BindingID,
 					Placeholder: true, Err: outcome.Reason})
@@ -475,14 +603,17 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				p.m.Requests.Add(1)
 				p.m.FailClosed.Add(1)
+				p.m.Inc(agentName, "fail_closed")
 				p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
+					Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: handlerErr(err)})
 				writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 				return
 			}
 		}
 
-		target := "https://" + req.Host + req.URL.Path
+		// Dial exactly the host:port that policy just verified, never the
+		// raw Host header (which may omit the port or smuggle userinfo).
+		target := "https://" + net.JoinHostPort(reqHost, strconv.Itoa(reqPort)) + req.URL.Path
 		if rawQuery != "" {
 			target += "?" + rawQuery
 		}
@@ -497,8 +628,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			p.m.Requests.Add(1)
 			p.m.FailClosed.Add(1)
+			p.m.Inc(agentName, "fail_closed")
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
-				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: err.Error()})
+				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), Verdict: "fail_closed", Err: handlerErr(err)})
 			writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 			return
 		}
@@ -516,9 +648,10 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			p.m.Requests.Add(1)
 			p.m.FailClosed.Add(1)
+			p.m.Inc(agentName, "fail_closed")
 			p.log.Log(audit.Entry{Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
 				Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), ReqBytes: body.N, ReqSHA256: body.Sum(),
-				Verdict: "fail_closed", Err: err.Error(), DurationMS: time.Since(reqStart).Milliseconds()})
+				Verdict: "fail_closed", Err: handlerErr(err), DurationMS: time.Since(reqStart).Milliseconds()})
 			writeRaw(tconn, http.StatusBadGateway, "bad gateway")
 			return
 		}
@@ -531,10 +664,11 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 		// Echo protection: on a host that has a binding, buffer the whole
 		// response and scan it for the substituted secret or the placeholder
-		// BEFORE any byte reaches the sandbox. Nothing is streamed until the
-		// scan completes: a streamed-then-cut response would already have
-		// leaked the secret. This is not DLP (a re-encoded secret still
-		// passes); it closes the plain echo case.
+		// BEFORE any byte reaches the sandbox. Headers/trailers and body are
+		// all scanned. Nothing is streamed until the scan completes: a
+		// streamed-then-cut response would already have leaked the secret.
+		// This is not DLP (a re-encoded secret still passes); it closes the
+		// plain echo case.
 		if p.broker != nil && p.broker.HasBindingForHost(agentName, reqHost) {
 			clean, serr := p.scanResponseBody(tconn, resp, agentName, reqHost, reqPort, req, reqStart, outcome.BindingID)
 			if serr != nil {
@@ -544,6 +678,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(clean))
 			resp.ContentLength = int64(len(clean))
+			resp.Trailer = nil
 		}
 		// The sandbox can be as slow as it wants reading the response; bound
 		// the write so a client that stops reading cannot pin the goroutine.
@@ -555,6 +690,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 		p.m.Requests.Add(1)
 		p.m.Allowed.Add(1)
+		p.m.Inc(agentName, "allow")
 		p.log.Log(audit.Entry{
 			Agent: agentName, Method: req.Method, Host: reqHost, Port: reqPort,
 			Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery), ReqBytes: body.N, RespBytes: rbody.N,
@@ -596,13 +732,20 @@ func (p *Proxy) scanResponseBody(tconn net.Conn, resp *http.Response, agent, hos
 		}
 		scan = dec
 	}
-	tokens, terr := p.broker.ResponseTokens(context.Background(), agent, host)
+	tokens, terr := func() ([]string, error) {
+		rctx, rcancel := context.WithTimeout(context.Background(), p.cfg.Timeout())
+		defer rcancel()
+		return p.broker.ResponseTokens(rctx, agent, host)
+	}()
 	if terr != nil {
 		p.failEcho(tconn, agent, host, port, req, start, binding, "secret resolve failed")
 		return nil, terr
 	}
 	for _, tok := range tokens {
-		if tok != "" && bytes.Contains(scan, []byte(tok)) {
+		if tok == "" {
+			continue
+		}
+		if bytes.Contains(scan, []byte(tok)) || headerContainsToken(resp.Header, tok) || headerContainsToken(resp.Trailer, tok) {
 			p.failEcho(tconn, agent, host, port, req, start, binding, "echo_detected")
 			return nil, errEchoDetected
 		}
@@ -614,6 +757,7 @@ func (p *Proxy) failEcho(tconn net.Conn, agent, host string, port int, req *http
 	start time.Time, binding, reason string) {
 	p.m.Requests.Add(1)
 	p.m.FailClosed.Add(1)
+	p.m.Inc(agent, "fail_closed")
 	p.log.Log(audit.Entry{Agent: agent, Method: req.Method, Host: host, Port: port,
 		Path: req.URL.Path, QuerySHA256: querySHA256(req.URL.RawQuery),
 		Verdict: "fail_closed", Binding: binding, Err: reason, DurationMS: time.Since(start).Milliseconds()})
@@ -635,6 +779,7 @@ func (p *Proxy) denyConnect(w http.ResponseWriter, r *http.Request, host string,
 	agentName string, status int, verdict, reason string, start time.Time) {
 	p.m.Requests.Add(1)
 	p.m.Denied.Add(1)
+	p.m.Inc(agentName, verdict)
 	p.log.Log(audit.Entry{
 		Agent: agentName, Host: host, Port: port, Verdict: verdict, Err: reason,
 		DurationMS: time.Since(start).Milliseconds(),
@@ -655,15 +800,43 @@ var hopByHop = map[string]bool{
 }
 
 func copyHeaders(dst, src http.Header) {
+	// Headers named by Connection: are hop-by-hop for this request and must
+	// not be forwarded either. X-Forwarded-* / Forwarded are stripped: the
+	// proxy never asserts a client identity downstream.
+	named := map[string]bool{}
+	for _, v := range src.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok != "" {
+				named[tok] = true
+			}
+		}
+	}
 	for k, vv := range src {
 		lk := strings.ToLower(k)
-		if hopByHop[lk] || lk == strings.ToLower(agentHeader) {
+		if hopByHop[lk] || named[lk] || lk == strings.ToLower(agentHeader) ||
+			strings.HasPrefix(lk, "x-forwarded-") || lk == "forwarded" {
 			continue
 		}
 		for _, v := range vv {
 			dst.Add(k, v)
 		}
 	}
+}
+
+// headerContainsToken reports whether any header value contains tok.
+func headerContainsToken(h http.Header, tok string) bool {
+	if h == nil || tok == "" {
+		return false
+	}
+	for _, vv := range h {
+		for _, v := range vv {
+			if strings.Contains(v, tok) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func splitHostPort(hostport string, defPort int) (string, int) {

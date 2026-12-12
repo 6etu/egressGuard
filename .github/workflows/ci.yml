@@ -4,27 +4,87 @@ on:
   push:
   pull_request:
 
+# Least privilege: jobs only read the repo (artifacts are workflow-scoped).
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      # v4 — SHA verified via api.github.com GET /repos/actions/checkout/git/ref/tags/v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # v5 — SHA verified via api.github.com GET /repos/actions/setup-go/git/ref/tags/v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.27'
+          go-version: '1.27.5'
           cache: true
       - name: vet
         run: go vet ./...
       - name: test (includes SIGHUP reload tests)
-        run: go test ./... -race -v
+        run: go test ./... -race -v -coverprofile=coverage.out -covermode=atomic
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage.out
+          if-no-files-found: warn
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+      # v9.3.0 — annotated tag d583c34f… dereferenced to its commit via
+      # api.github.com GET /repos/golangci/golangci-lint-action/git/tags/<tag-sha>
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+      # v1.1.4 — latest golang.org/x/vuln release at hardening time
+      # (api.github.com GET /repos/golang/vuln/releases/latest).
+      - name: govulncheck
+        # v1.11.0+ required under Go 1.27.5: v1.1.4 vendors x/tools v0.29.0
+        # whose SSA builder panics on the 1.27.5 ast (CI-proven, PR #14).
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      # v2.30.0 — latest securego/gosec release (api.github.com …/releases/latest).
+      # Exclusions mirror .golangci.yml exactly (incl. its documented
+      # baseline of pre-existing findings — see the file header). The
+      # standalone step stays independent of the linter config on purpose.
+      - name: gosec
+        run: >-
+          go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          -exclude=G104,G302,G304,G402,G703,G704,G706,G101,G103,G306,G705 ./...
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # v3 — SHA verified via api.github.com GET /repos/docker/setup-buildx-action/git/ref/tags/v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: build image
         run: docker build -t egressguard:ci .
+      # v0.36.0 — annotated tag a9c7b0f0… dereferenced via api.github.com
+      # GET /repos/aquasecurity/trivy-action/git/tags/<tag-sha>. Fails the job
+      # on CRITICAL/HIGH fixable vulnerabilities in the built image.
+      - name: trivy scan image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: egressguard:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
       - name: run image
         run: |
           docker run --rm -d --name egressguard -p 8080:8080 -p 9090:9090 \
@@ -40,6 +100,7 @@ jobs:
         run: |
           set +e
           docker run -d --name egressguard-hard --read-only --cap-drop ALL \
+            --security-opt seccomp=./deploy/seccomp/egressguard.json \
             --tmpfs /data:rw,noexec,nosuid,size=64m,uid=65532,gid=65532,mode=0700 \
             -p 8081:8080 -p 9091:9090 \
             -v "$PWD/configs:/etc/egressguard:ro" \
@@ -69,8 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: docker versions
         run: |
@@ -102,6 +163,9 @@ jobs:
           grep -Eq 'gw_priority:[[:space:]]*"?100"?' /tmp/compose.rendered.yml \
             || { echo "::error::compose did not render gw_priority: 100"; exit 1; }
 
+      - name: generate throwaway demo TLS (admin listener)
+        run: sh ./deploy/compose/tls/gencert.sh
+
       - name: build images
         run: docker compose build
 
@@ -119,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           for i in $(seq 1 60); do
-            if curl --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
+            if curl -k --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" https://127.0.0.1:9090/healthz >/dev/null 2>&1; then
               echo "admin gateway ready after ${i} attempt(s)"
               break
             fi
@@ -223,13 +287,13 @@ jobs:
           [ "$rc" -ne 0 ] || { echo "::error::sandbox reached the internet without the proxy"; exit 1; }
 
           # 8) admin guard: foreign Host -> 400, foreign Origin -> 403.
-          got="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer egtok_admin_demo" -H 'Host: evil.example' http://127.0.0.1:9090/healthz)"
+          got="$(curl -k --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer egtok_admin_demo" -H 'Host: evil.example' https://127.0.0.1:9090/healthz)"
           echo "admin Host: evil.example -> $got"
           [ "$got" = 400 ] || { echo "::error::admin accepted a foreign Host"; exit 1; }
 
-          got="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer egtok_admin_demo" -H 'Origin: https://evil.example' http://127.0.0.1:9090/healthz)"
+          got="$(curl -k --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer egtok_admin_demo" -H 'Origin: https://evil.example' https://127.0.0.1:9090/healthz)"
           echo "admin Origin: https://evil.example -> $got"
           [ "$got" = 403 ] || { echo "::error::admin accepted a foreign Origin"; exit 1; }
 
@@ -237,7 +301,7 @@ jobs:
           # the proxy logs after writing the response, so curl can return
           # before the audit ring is updated.
           for i in $(seq 1 20); do
-            curl --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" http://127.0.0.1:9090/export.csv -o /tmp/egressguard.csv
+            curl -k --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" https://127.0.0.1:9090/export.csv -o /tmp/egressguard.csv
             if grep -q 'deny_no_rule' /tmp/egressguard.csv \
               && grep -q 'deny_placeholder' /tmp/egressguard.csv \
               && grep -q '401' /tmp/egressguard.csv; then
@@ -322,7 +386,7 @@ jobs:
           # container because the distroless proxy has no shell).
           docker compose restart proxy
           for i in $(seq 1 30); do
-            if curl --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" http://127.0.0.1:9090/healthz >/dev/null 2>&1; then
+            if curl -k --noproxy '*' -fsS -H "Authorization: Bearer egtok_admin_demo" https://127.0.0.1:9090/healthz >/dev/null 2>&1; then
               break
             fi
             sleep 1
@@ -366,7 +430,7 @@ jobs:
         run: |
           set -euo pipefail
           if grep -R "EGRESS_INSECURE_ALLOW_OPEN_ADMIN\|EGRESS_MTLS_INSECURE_ALLOW_DISABLED" docker-compose.yml deploy/compose; then
-            echo "::error::insecure hatch committed in compose"; exit 1
+            echo "::error::insecure hatch committed in compose — the demo must use EGRESS_ADMIN_TLS_CERT/EGRESS_ADMIN_TLS_KEY (admin TLS), never EGRESS_INSECURE_ALLOW_OPEN_ADMIN"; exit 1
           fi
           if grep -R "insecure_allow_open_admin\|insecure_allow_disabled" deploy/compose; then
             echo "::error::insecure hatch committed in demo config"; exit 1

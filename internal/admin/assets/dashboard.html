@@ -3,24 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>EgressGuard</title>
-<style>
-  :root { color-scheme: light dark; }
-  body { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 16px; }
-  h1 { font-size: 15px; margin: 0 0 12px; }
-  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
-  input, select, button { font: inherit; padding: 3px 6px; }
-  a { color: inherit; }
-  .wrap { display: grid; grid-template-columns: 1fr 320px; gap: 14px; align-items: start; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid #8884; white-space: nowrap; font-size: 12px; }
-  th { position: sticky; top: 0; background: #8882; }
-  .allow { color: #0a7; }
-  .deny { color: #c33; }
-  .alert { color: #b70; }
-  .card { border: 1px solid #8884; padding: 8px; margin-bottom: 10px; }
-  .muted { color: #8888; }
-  #alerts div { border-bottom: 1px solid #8883; padding: 3px 0; }
-</style>
+<link rel="stylesheet" href="/assets/dashboard.css">
 </head>
 <body>
 <h1>EgressGuard &mdash; egress audit</h1>
@@ -51,65 +34,6 @@
     <div class="card muted">Heuristics: burst, large upload, upload ratio, suspicious destination. Bodies are never stored &mdash; only a SHA-256 prefix.</div>
   </div>
 </div>
-<script>
-const $ = (id) => document.getElementById(id);
-let data = { requests: [], alerts: [] };
-
-function filtered() {
-  const a = $("agent").value.trim(), v = $("verdict").value;
-  return data.requests.filter(e => (!a || e.agent === a) && (!v || e.verdict === v));
-}
-
-function td(text) { const e = document.createElement("td"); e.textContent = text; return e; }
-function render() {
-  const rows = filtered().slice().reverse();
-  const tbody = $("rows");
-  tbody.textContent = "";
-  for (const e of rows) {
-    const tr = document.createElement("tr");
-    const t = document.createElement("td"); t.textContent = (e.ts || "").slice(11, 19); tr.appendChild(t);
-    tr.appendChild(td(e.agent || ""));
-    tr.appendChild(td(e.method || ""));
-    tr.appendChild(td(e.host || ""));
-    tr.appendChild(td(e.path || ""));
-    tr.appendChild(td(e.req_bytes || 0));
-    tr.appendChild(td(e.resp_bytes || 0));
-    tr.appendChild(td(e.status || ""));
-    const v = document.createElement("td"); v.textContent = e.verdict; v.className = e.verdict === "allow" ? "allow" : "deny"; tr.appendChild(v);
-    tr.appendChild(td(e.binding || ""));
-    tbody.appendChild(tr);
-  }
-  $("count").textContent = `${rows.length} / ${data.requests.length}`;
-  const alerts = $("alerts");
-  alerts.textContent = "";
-  const list = data.alerts.slice().reverse();
-  if (list.length === 0) { const d = document.createElement("div"); d.className = "muted"; d.textContent = "none"; alerts.appendChild(d); }
-  else for (const a of list) {
-    const d = document.createElement("div"); d.className = "alert";
-    const b = document.createElement("b"); b.textContent = a.kind; d.appendChild(b); d.appendChild(document.createTextNode(" " + (a.agent || "") + " " + (a.host || "")));
-    const br = document.createElement("br"); d.appendChild(br);
-    const s = document.createElement("span"); s.className = "muted"; s.textContent = a.detail; d.appendChild(s);
-    alerts.appendChild(d);
-  }
-  const q = new URLSearchParams();
-  if ($("agent").value.trim()) q.set("agent", $("agent").value.trim());
-  if ($("verdict").value) q.set("verdict", $("verdict").value);
-  $("csv").href = "/export.csv?" + q.toString();
-  $("json").href = "/export.json?" + q.toString();
-}
-
-async function tick() {
-  try {
-    const r = await fetch("/requests.json", { cache: "no-store" });
-    data = await r.json();
-    render();
-  } catch (e) { /* transient */ }
-}
-
-$("agent").addEventListener("input", render);
-$("verdict").addEventListener("change", render);
-tick();
-setInterval(tick, 3000);
-</script>
+<script src="/assets/dashboard.js" defer></script>
 </body>
 </html>

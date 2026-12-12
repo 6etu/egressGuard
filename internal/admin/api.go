@@ -10,9 +10,12 @@ package admin
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/egressguard/egressguard/internal/policy"
 	"github.com/egressguard/egressguard/internal/proxy"
@@ -24,8 +27,98 @@ type Options struct {
 	AllowedHosts []string
 	// AllowedOrigins are accepted Origin header values for browser requests.
 	AllowedOrigins []string
-	// Token, when non-empty, requires Authorization: Bearer <token>.
+	// Token, when non-empty, requires Authorization: Bearer ***.
+	// Legacy token: treated as a write token (full access) for backward
+	// compatibility. If ReadToken/WriteToken are set they take precedence
+	// (Token still accepted as legacy write token).
 	Token string
+	// ReadToken, when non-empty, allows read-only access (GET routes,
+	// dashboard data). Mutating POST /admin/* routes require WriteToken
+	// (or legacy Token).
+	ReadToken string
+	// WriteToken, when non-empty, allows full access including mutating
+	// POST /admin/* routes.
+	WriteToken string
+	// MaxAuthFailures is the number of failed auth attempts per IP within
+	// AuthFailureWindow before 429. Zero means default (10).
+	MaxAuthFailures int
+	// AuthFailureWindow is the sliding window for auth failures. Zero means default (1 minute).
+	AuthFailureWindow time.Duration
+	// Logger, when non-nil, receives guard refusals. Nil means slog.Default().
+	Logger *slog.Logger
+}
+
+const (
+	defaultMaxAuthFailures   = 10
+	defaultAuthFailureWindow = time.Minute
+	adminCustomHeader        = "X-EgressGuard-Admin"
+)
+
+type authLimiter struct {
+	mu       sync.Mutex
+	failures map[string][]time.Time
+	max      int
+	window   time.Duration
+}
+
+func newAuthLimiter(max int, window time.Duration) *authLimiter {
+	if max <= 0 {
+		max = defaultMaxAuthFailures
+	}
+	if window <= 0 {
+		window = defaultAuthFailureWindow
+	}
+	return &authLimiter{failures: make(map[string][]time.Time), max: max, window: window}
+}
+
+func (l *authLimiter) exceeded(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(ip)
+	return len(l.failures[ip]) >= l.max
+}
+
+func (l *authLimiter) recordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(ip)
+	l.failures[ip] = append(l.failures[ip], time.Now())
+	if len(l.failures) > 10000 {
+		for k := range l.failures {
+			l.pruneLocked(k)
+			if len(l.failures[k]) == 0 {
+				delete(l.failures, k)
+			}
+		}
+	}
+}
+
+func (l *authLimiter) pruneLocked(ip string) {
+	ts := l.failures[ip]
+	cutoff := time.Now().Add(-l.window)
+	i := 0
+	for i < len(ts) && ts[i].Before(cutoff) {
+		i++
+	}
+	if i == 0 {
+		return
+	}
+	if i == len(ts) {
+		delete(l.failures, ip)
+		return
+	}
+	l.failures[ip] = append([]time.Time(nil), ts[i:]...)
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown"
 }
 
 // Handler builds the admin mux. reload is invoked by POST /admin/reload and
@@ -107,27 +200,110 @@ func Handler(p *proxy.Proxy, reload func() error, opt Options) http.Handler {
 	return guard(opt, mux)
 }
 
-// guard applies, in order: Host validation (anti-rebinding), bearer auth, and
-// Origin validation (anti-CSRF for browser clients).
+func bearerToken(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+func tokenMatches(provided, expected string) bool {
+	if expected == "" || provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+// tokenLevel: 0 = none/invalid, 1 = read, 2 = write. Legacy Token counts as write.
+func tokenLevel(r *http.Request, opt Options) int {
+	provided := bearerToken(r)
+	if provided == "" {
+		return 0
+	}
+	if tokenMatches(provided, opt.WriteToken) || tokenMatches(provided, opt.Token) {
+		return 2
+	}
+	if tokenMatches(provided, opt.ReadToken) {
+		return 1
+	}
+	return 0
+}
+
+func authConfigured(opt Options) bool {
+	return opt.Token != "" || opt.ReadToken != "" || opt.WriteToken != ""
+}
+
+func isMutatingAdminRoute(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	path := r.URL.Path
+	return path == "/admin/policy" || path == "/admin/reload" || strings.HasPrefix(path, "/admin/")
+}
+
+// guard applies, in order: security headers, Host validation (anti-rebinding),
+// bearer auth with roles + rate-limit, and Origin/custom-header validation
+// (anti-CSRF for browser clients and non-browser POSTs).
 func guard(opt Options, next http.Handler) http.Handler {
+	logger := opt.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	limiter := newAuthLimiter(opt.MaxAuthFailures, opt.AuthFailureWindow)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cache-Control", "no-store")
+		ip := clientIP(r)
 		if !hostAllowed(r.Host, opt.AllowedHosts) {
+			logger.Warn("admin guard: invalid Host", "status", http.StatusBadRequest, "ip", ip, "host", r.Host, "path", r.URL.Path, "method", r.Method)
 			http.Error(w, "invalid Host header", http.StatusBadRequest)
 			return
 		}
-		auth := r.Header.Get("Authorization")
-		tokenOK := false
-		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-			tokenOK = subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[7:])), []byte(opt.Token)) == 1
-		}
-		if opt.Token != "" && !tokenOK {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="egressguard"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if authConfigured(opt) && limiter.exceeded(ip) {
+			logger.Warn("admin guard: auth rate-limit exceeded", "status", http.StatusTooManyRequests, "ip", ip, "path", r.URL.Path)
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
 			return
+		}
+		if authConfigured(opt) {
+			level := tokenLevel(r, opt)
+			if isMutatingAdminRoute(r) {
+				if level < 2 {
+					if level == 0 {
+						limiter.recordFailure(ip)
+					}
+					logger.Warn("admin guard: unauthorized/forbidden mutating route", "status", http.StatusUnauthorized, "ip", ip, "path", r.URL.Path, "method", r.Method, "level", level)
+					w.Header().Set("WWW-Authenticate", `Bearer realm="egressguard"`)
+					if level == 1 {
+						http.Error(w, "forbidden: write token required", http.StatusForbidden)
+					} else {
+						http.Error(w, "unauthorized", http.StatusUnauthorized)
+					}
+					return
+				}
+			} else if level == 0 {
+				limiter.recordFailure(ip)
+				logger.Warn("admin guard: unauthorized", "status", http.StatusUnauthorized, "ip", ip, "path", r.URL.Path, "method", r.Method)
+				w.Header().Set("WWW-Authenticate", `Bearer realm="egressguard"`)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		if !originAllowed(r, opt.AllowedOrigins) {
+			logger.Warn("admin guard: cross-origin refused", "status", http.StatusForbidden, "ip", ip, "path", r.URL.Path, "method", r.Method, "origin", r.Header.Get("Origin"))
 			http.Error(w, "cross-origin request refused", http.StatusForbidden)
 			return
+		}
+		if isMutatingAdminRoute(r) {
+			origin := r.Header.Get("Origin")
+			hasCustom := r.Header.Get(adminCustomHeader) != ""
+			if origin == "" && !hasCustom {
+				logger.Warn("admin guard: mutating POST without Origin and without custom header", "status", http.StatusForbidden, "ip", ip, "path", r.URL.Path, "method", r.Method)
+				http.Error(w, "cross-origin request refused", http.StatusForbidden)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -165,7 +341,8 @@ func hostAllowed(host string, allowed []string) bool {
 }
 
 // originAllowed rejects browser requests that carry a foreign Origin or a
-// cross-site Sec-Fetch-Site. Non-browser clients (no Origin) are unaffected.
+// cross-site Sec-Fetch-Site. Non-browser clients (no Origin) are unaffected
+// for safe methods; mutating POSTs are handled separately in guard.
 func originAllowed(r *http.Request, allowed []string) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {

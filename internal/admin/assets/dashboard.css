@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; }
+body { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 16px; }
+h1 { font-size: 15px; margin: 0 0 12px; }
+.bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+input, select, button { font: inherit; padding: 3px 6px; }
+a { color: inherit; }
+.wrap { display: grid; grid-template-columns: 1fr 320px; gap: 14px; align-items: start; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid #8884; white-space: nowrap; font-size: 12px; }
+th { position: sticky; top: 0; background: #8882; }
+.allow { color: #0a7; }
+.deny { color: #c33; }
+.alert { color: #b70; }
+.card { border: 1px solid #8884; padding: 8px; margin-bottom: 10px; }
+.muted { color: #8888; }
+#alerts div { border-bottom: 1px solid #8883; padding: 3px 0; }

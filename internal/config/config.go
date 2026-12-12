@@ -7,8 +7,10 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -19,11 +21,26 @@ import (
 	"github.com/egressguard/egressguard/internal/policy"
 )
 
+// Bounds enforced by Load/Validate. A config document is small by nature
+// (a few agents and rules): anything past MaxConfigBytes is treated as a
+// mistake or an attack, never parsed.
+const (
+	MaxConfigBytes            = 4 << 20 // 4 MiB hard cap on the file read by Load
+	MaxBodyBytesLimit         = 64 << 20
+	MaxUpstreamTimeoutSeconds = 600
+	MinAdminTokenLen          = 16
+)
+
 type Config struct {
-	ListenAddr                 string             `json:"listen_addr"`
-	AdminAddr                  string             `json:"admin_addr"`
-	AdminToken                 string             `json:"admin_token"`
-	InsecureAllowOpenAdmin     bool               `json:"-"`
+	ListenAddr             string `json:"listen_addr"`
+	AdminAddr              string `json:"admin_addr"`
+	AdminToken             string `json:"admin_token"`
+	InsecureAllowOpenAdmin bool   `json:"-"`
+	// AdminTLSCert/AdminTLSKey are env-only (EGRESS_ADMIN_TLS_CERT/KEY, wired
+	// by main): a cert path committed in the document would be the same
+	// forgotten-in-prod mistake as the other escape hatches.
+	AdminTLSCert               string             `json:"-"`
+	AdminTLSKey                string             `json:"-"`
 	CAFile                     string             `json:"ca_file"`
 	AllowedConnectPorts        []int              `json:"allowed_connect_ports"`
 	MaxBodyBytes               int64              `json:"max_body_bytes"`
@@ -109,6 +126,18 @@ func (c *Config) Validate() error {
 	if c.MaxBodyBytes <= 0 {
 		return fmt.Errorf("max_body_bytes must be > 0")
 	}
+	if c.MaxBodyBytes > MaxBodyBytesLimit {
+		return fmt.Errorf("max_body_bytes %d exceeds the %d-byte ceiling", c.MaxBodyBytes, int64(MaxBodyBytesLimit))
+	}
+	// <= 0 keeps the Timeout() fallback (30s); only absurd values are refused.
+	if c.UpstreamTimeoutSeconds > MaxUpstreamTimeoutSeconds {
+		return fmt.Errorf("upstream_timeout_seconds %d exceeds the %ds ceiling", c.UpstreamTimeoutSeconds, MaxUpstreamTimeoutSeconds)
+	}
+	// An empty admin_token stays legal here (loopback-only posture is a
+	// ValidateStartup concern); a *short* one is a false sense of security.
+	if c.AdminToken != "" && len(c.AdminToken) < MinAdminTokenLen {
+		return fmt.Errorf("admin_token is %d characters: refusing a token shorter than %d characters", len(c.AdminToken), MinAdminTokenLen)
+	}
 	// A security tool must not silently accept a non-loopback bind with
 	// upstream verification disabled: that combination is a debugging aid and
 	// has no legitimate production use.
@@ -135,14 +164,27 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// AdminTLSConfigured reports whether an admin TLS cert+key pair is wired
+// (env EGRESS_ADMIN_TLS_CERT / EGRESS_ADMIN_TLS_KEY, loaded by main).
+func (c *Config) AdminTLSConfigured() bool {
+	return c.AdminTLSCert != "" && c.AdminTLSKey != ""
+}
+
 // ValidateStartup enforces the boot-time refusals that depend on the effective
 // (post-override) listen/admin addresses. It is separate from Validate because
 // the CLI can override admin_addr and ca_file after the file is loaded, so the
 // file-level Validate cannot see the final values. Each refusal names the exact
 // config key that re-enables the old behaviour.
 func (c *Config) ValidateStartup() error {
-	if c.AdminToken == "" && !isLoopbackBind(c.AdminAddr) && !c.InsecureAllowOpenAdmin {
-		return fmt.Errorf("admin_token is empty and admin_addr %q is not loopback: set admin_token, or set insecure_allow_open_admin: true to allow an open admin API", c.AdminAddr)
+	if !isLoopbackBind(c.AdminAddr) && !c.InsecureAllowOpenAdmin {
+		switch {
+		case c.AdminToken == "":
+			return fmt.Errorf("admin_token is empty and admin_addr %q is not loopback: set admin_token, or set insecure_allow_open_admin: true to allow an open admin API", c.AdminAddr)
+		case !c.AdminTLSConfigured():
+			// A bearer token over plaintext HTTP is sniffable by anyone on
+			// the path: off-loopback the admin API needs TLS *and* a token.
+			return fmt.Errorf("admin_addr %q is not loopback and the admin API is served over plaintext HTTP: set EGRESS_ADMIN_TLS_CERT and EGRESS_ADMIN_TLS_KEY (admin TLS), or bind admin_addr to loopback, or set insecure_allow_open_admin: true", c.AdminAddr)
+		}
 	}
 	if !c.MTLS.Required && !isLoopbackBind(c.ListenAddr) && !c.MTLS.InsecureAllowDisabled {
 		return fmt.Errorf("mtls.required is false and listen_addr %q is not loopback: set mtls.required: true, or set mtls.insecure_allow_disabled: true to allow it", c.ListenAddr)
@@ -167,11 +209,22 @@ func isLoopbackBind(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// Load reads, parses and validates the document.
+// Load reads, parses and validates the document. Decoding is strict
+// (DisallowUnknownFields): a misspelled or obsolete key is an explicit error
+// naming the key, never a silently ignored no-op. The read is bounded to
+// MaxConfigBytes.
 func Load(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, MaxConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxConfigBytes {
+		return nil, fmt.Errorf("parse %s: config file exceeds %d bytes", path, MaxConfigBytes)
 	}
 	cfg := Default()
 	// The insecure escape hatches are env-only: a boolean committed in the
@@ -180,6 +233,12 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(raw, &probe); err == nil {
 		if _, ok := probe["insecure_allow_open_admin"]; ok {
 			return nil, fmt.Errorf("%s: insecure_allow_open_admin must be set via env EGRESS_INSECURE_ALLOW_OPEN_ADMIN, not in the config file", path)
+		}
+		if _, ok := probe["admin_tls_cert"]; ok {
+			return nil, fmt.Errorf("%s: admin_tls_cert must be set via env EGRESS_ADMIN_TLS_CERT, not in the config file", path)
+		}
+		if _, ok := probe["admin_tls_key"]; ok {
+			return nil, fmt.Errorf("%s: admin_tls_key must be set via env EGRESS_ADMIN_TLS_KEY, not in the config file", path)
 		}
 		if mraw, ok := probe["mtls"]; ok {
 			var m map[string]json.RawMessage
@@ -190,7 +249,17 @@ func Load(path string) (*Config, error) {
 			}
 		}
 	}
-	if err := json.Unmarshal(raw, cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(cfg); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	// A second JSON document trailing the first is a mistake, not a config.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("parse %s: trailing data after the config document", path)
+		}
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if err := cfg.Validate(); err != nil {

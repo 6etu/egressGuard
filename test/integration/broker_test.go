@@ -90,12 +90,12 @@ func brokerProxy(t *testing.T, upPort int, auditBuf *lockedBuffer) (*httptest.Se
 	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ListenAddr:             "127.0.0.1:0",
-		AdminAddr:              "127.0.0.1:0",
-		AllowedConnectPorts:    []int{443, upPort},
-		MaxBodyBytes:           1 << 20,
-		UpstreamTimeoutSeconds: 5,
-		AllowPrivateNetworks:   true,
+		ListenAddr:                 "127.0.0.1:0",
+		AdminAddr:                  "127.0.0.1:0",
+		AllowedConnectPorts:        []int{443, upPort},
+		MaxBodyBytes:               1 << 20,
+		UpstreamTimeoutSeconds:     5,
+		AllowPrivateNetworks:       true,
 		UpstreamInsecureSkipVerify: true,
 		Broker: config.BrokerConfig{
 			Enabled:       true,

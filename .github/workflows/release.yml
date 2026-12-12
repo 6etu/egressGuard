@@ -5,17 +5,26 @@ on:
     tags:
       - 'v*'
 
+# Least privilege by default; only the release job (which publishes assets)
+# gets contents: write.
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      # v4 — SHA verified via api.github.com GET /repos/actions/checkout/git/ref/tags/v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # v5 — SHA verified via api.github.com GET /repos/actions/setup-go/git/ref/tags/v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.27'
+          go-version: '1.27.5'
           cache: true
       - name: vet
         run: go vet ./...
@@ -25,6 +34,7 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         include:
@@ -33,10 +43,10 @@ jobs:
           - goos: linux
             goarch: arm64
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.27'
+          go-version: '1.27.5'
           cache: true
       - name: build
         env:
@@ -47,7 +57,8 @@ jobs:
           go build -trimpath -ldflags="-s -w" \
             -o dist/egressguard-${{ matrix.goos }}-${{ matrix.goarch }} \
             ./cmd/egressguard
-      - uses: actions/upload-artifact@v4
+      # v4 — SHA verified via api.github.com GET /repos/actions/upload-artifact/git/ref/tags/v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: egressguard-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/egressguard-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -55,19 +66,43 @@ jobs:
   release:
     needs: [build, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      # v4 — SHA verified via api.github.com GET /repos/actions/download-artifact/git/ref/tags/v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
+      # v0.24.4 — annotated tag cbc38865… dereferenced via api.github.com
+      # GET /repos/anchore/sbom-action/git/tags/<tag-sha>. Syft against the
+      # built binaries; syft-version pinned to the latest release verified
+      # at hardening time (api.github.com GET /repos/anchore/syft/releases/latest).
+      - name: SBOM (syft)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: dist
+          format: spdx-json
+          output-file: dist/egressguard-${{ github.ref_name }}.bom.spdx.json
+          syft-version: v1.57.2
+          artifact-name: sbom
+          upload-release-assets: false
       - name: checksums
         working-directory: dist
-        run: sha256sum egressguard-* > SHA256SUMS
+        run: sha256sum egressguard-linux-* egressguard-*.bom.spdx.json > SHA256SUMS
+      # TODO(P2, 2026-12): sign SHA256SUMS + SBOM with cosign keyless
+      # (sigstore/cosign-installer + cosign sign-blob --output-signature)
+      # and ship the .sig/.pem alongside SHA256SUMS. Deferred: needs the
+      # Sigstore transparency-log policy decision (identity pinning to
+      # this workflow's OIDC subject) — signed but unverified-by-policy
+      # signatures would be security theatre. Checksums remain, unsigned.
       - name: create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/egressguard-linux-amd64
             dist/egressguard-linux-arm64
+            dist/egressguard-*.bom.spdx.json
             dist/SHA256SUMS
           body_path: RELEASE_NOTES.md

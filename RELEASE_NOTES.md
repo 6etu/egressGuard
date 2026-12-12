@@ -1,39 +1,118 @@
-# EgressGuard v0.5.0
+# EgressGuard v0.6.0
 
 Self-hosted, deny-by-default egress proxy for AI agents and MCP servers.
 
-## What's new in v0.5.0
-- **Response echo fail-closed**: on hosts with a credential binding, the upstream response is buffered and scanned for the substituted secret or placeholder before any byte reaches the sandbox; a match is blocked fail-closed (502). gzip bodies are decoded for scanning. This is not DLP: a re-encoded secret still passes.
-- **Real client key rotation**: the client key pair is rotated at each renewal; the previous key is accepted for 5 minutes so in-flight connections survive. `vault rekey` re-encrypts all secrets to a new master key (read from stdin, never argv) with `.bak` backup and restore-on-failure.
-- **Per-agent key isolation**: one named volume per agent; a sandbox mounts only its own. The demo adds a second agent and sandbox.
-- **DNS/UDP egress test**: the compose job compares the proxy's outbound network with the sandbox and fails if the sandbox resolves via 1.1.1.1 or sends UDP to 8.8.8.8:443.
-- **Env-only insecure hatches**: `insecure_allow_open_admin` and `mtls.insecure_allow_disabled` are set only via environment variables; using one logs a fail-closed line. A key present in the config file is refused at load.
-- **SAN identity**: client certificates carry a DNS SAN equal to the agent id; CN and SAN must both equal the agent exactly (no prefix, empty or wildcard).
-- **Strict method match**: policy methods are normalized to uppercase at load and compared strictly, so `get`/`Get` are rejected while `GET` is allowed.
-- **Agent-id rule**: `[a-z0-9-]{1,64}`, rejecting empty, `.` and `..`.
-- **SSRF compose test**: a literal fetched through the proxy must return 403 (a direct connection fails the step).
+## What's new in v0.6.0
+- Security audit fixes: stored XSS in admin dashboard (textContent + CSP), broker substitution safety (URL-escaped secrets, no whole-value decode), body cap enforced when broker disabled, detect config applied on reload, SSRF Teredo/6to4 coverage.
+- Lower-severity hardening: constant-time token compare, atomic master-key write, earliest-expiry leaf eviction, lowercase host normalization, CSV formula-injection mitigation.
+- CI: -race on tests, release gated on test job.
 
 ## Included
-- CONNECT + MITM proxy, deny-by-default, per-agent allowlist (exact + wildcard domains, ports, methods).
-- Hot reload (fsnotify, SIGHUP, admin API), validate-then-swap, `policy_stale` flag.
-- Anti-SSRF: literal-IP refusal, `resolvePinned`, redirects not followed, per-hop policy.
-- Credential brokering: AES-256-GCM, master key 0600, stdin-only `vault set`/`vault rekey`, exact-match `EGRESS_PHC_<id>` placeholders, no substitution off-binding.
-- Admin API + embedded dashboard, Host/Origin/token guard, CSV/JSON export (with `query_sha256`).
-- Exfiltration heuristics: burst, large_upload, upload_ratio, suspicious_destination.
-- mTLS per sandbox (off by default, enabled in the Compose demo).
-- Persistent JSONL audit (deny/fail_closed at minimum, size rotation).
+- CONNECT + MITM proxy, deny-by-default, per-agent allowlist.
+- Hot reload (fsnotify, SIGHUP, admin API).
+- Anti-SSRF including Teredo/6to4.
+- Credential brokering with safe substitution.
+- Admin API + dashboard with CSP.
+- mTLS per sandbox.
 
 ## Binaries
 - `egressguard-linux-amd64`
 - `egressguard-linux-arm64`
 - `SHA256SUMS`
 
-## Deliberate limitations
-- v0.5, not audited, not for production.
-- No response-body DLP / redaction; the echo scan is not DLP (a re-encoded secret still passes).
-- mTLS is optional, and most tools need explicit client-certificate configuration. Sandboxes share the same Docker host and group: use one volume per agent in production.
-- In-memory audit plus an optional JSONL file.
-- Single-node, Compose >= 2.33.
+## License
+MIT.
+
+# EgressGuard v0.7.0
+
+Self-hosted, deny-by-default egress proxy for AI agents and MCP servers.
+
+## What's new in v0.7.0 — Phase 1 (security) + Phase 2 (performance)
+
+### Security (Phase 1)
+- **Admin TLS off loopback (P0-1)**: a non-loopback `admin_addr` now refuses
+  plaintext HTTP — even with a token. Set both `EGRESS_ADMIN_TLS_CERT` and
+  `EGRESS_ADMIN_TLS_KEY` (env only) or bind to loopback. See migration below.
+- **Dashboard CSP (P0-2)**: JS/CSS are external embedded assets; the CSP has
+  no `'unsafe-inline'` and no nonce. The dashboard prompts for the admin
+  token and keeps it in JS memory only (never `localStorage`).
+- **Tunnel revocation (P1-1)**, **dialed port = verified port (P1-2)**,
+  **bounded tunneled request heads (P1-3)**: a revoked agent loses access on
+  the very next tunneled request; internal port divergence is refused.
+- **No secret in error logs (P1-4) / response echo scan (P1-5)**: transport
+  errors are logged as fixed strings; bound-host responses (headers,
+  trailers, body) are scanned for the substituted secret before delivery.
+- **Vault**: crash-safe `rekey` with `.bak` purged on success (P1-6), new
+  `vault delete` (P1-7), atomic writes (P1-8), validated CA loading (P1-9),
+  AES-GCM AAD bound to `secret_id` (P1-10). Short admin tokens (< 16 chars)
+  are refused; admin auth failures are rate-limited per IP (P1-11); mutating
+  POSTs require `Origin`/custom header (P1-12).
+- **Audit integrity (P1-13)**: opt-in JSONL persistence now hash-chains every
+  line (`seq`/`prev_hash`/`hash`), persists alerts, and `fsync`s deny /
+  fail-closed writes. The audited `path` is truncated to its first segment.
+- **Supply chain (P1-14)**: golangci-lint, govulncheck, gosec, Trivy, SBOM
+  (syft, release workflow), SHA-pinned actions, Dependabot, and
+  `deploy/seccomp/egressguard.json` (proxy service in Compose; hardened
+  smoke in the `docker` job). Binary signing (cosign) remains a TODO in
+  `release.yml`.
+
+### Performance (Phase 2)
+- Hot paths measured before/after; policy matching and broker substitution
+  improved materially with zero reported regressions in the measured set.
+  **Raw numbers are not copied here** — see `docs/PERFORMANCE.md` for the
+  benchmarks, methodology and limits (non-isolated shared machine).
+
+### CLI
+- `egressguard validate -config PATH` — would this document start the server?
+- `egressguard explain -config PATH -agent NAME -host HOST [-port N] [-method M]`
+- `egressguard vault set|list|delete|rekey` (see SECURITY.md for semantics).
+  Both argument orders work: `-config` before or after the subcommand.
+
+## Behaviour changes operators must know
+- **Non-loopback admin without TLS refuses to start** (token alone no longer
+  suffices). Loopback binds are unchanged.
+- **Reload refuses any change outside `policy` and `detect`**, naming the
+  field; restart the process to apply such changes. Reloads are serialized.
+- **Persisted audit now records deny + alerts with a hash-chain**; `path` is
+  truncated to the first segment everywhere (memory ring, CSV, JSONL).
+- **`normalizeHost` is idempotent**: an already-normalized host (including
+  IP literals) round-trips unchanged — no behavioural widening.
+- **`vault set`/`delete`/`rekey` while running take effect at the next
+  restart** (logged loudly). `rekey` purges its `.bak` backups on success:
+  keep your own backup of `master.key` + `vault.json` before rotating.
+
+## Migration guide (minimal)
+1. Admin off loopback: generate a cert/key pair, export
+   `EGRESS_ADMIN_TLS_CERT` + `EGRESS_ADMIN_TLS_KEY`, restart. (Demo stack:
+   the throwaway cert in `deploy/compose/tls/` already does this — never
+   reuse it outside the lab. See `docs/HARDENING.md`.)
+2. Lengthen any `admin_token` shorter than 16 characters, then restart.
+3. If you relied on hot-reloading token/bind/broker fields: move those edits
+   to a restart; keep reloads for `policy`/`detect` only. Run
+   `egressguard validate -config …` before any deploy.
+4. Enable `audit.persist_file` if you need durable deny records; verify the
+   chain with the audit verifier described in `docs/HARDENING.md`.
+
+## Proof levels (honest)
+No run was observed while writing these notes. Defects above refer to jobs
+present in `.github/workflows/ci.yml` (`test` runs `go vet` + `go test ./…
+-race -v -coverprofile=…`; `docker` builds + Trivy + hardened smoke with
+seccomp; `compose` exercises the demo stack end to end) and the `release`
+workflow (SBOM step). Read them as "verified by CI job X if that job ran
+green", never as an observed execution. Cosign signing, Helm, OIDC/STS
+rotation and generic response DLP are **not** shipped.
+
+## Included
+- CONNECT + MITM proxy, deny-by-default, per-agent allowlist.
+- Hot reload (fsnotify, SIGHUP, admin API) — `policy`/`detect` only.
+- Anti-SSRF, credential brokering, per-sandbox mTLS, admin TLS off loopback.
+- Admin API + dashboard (external assets, CSP), metrics, CLI validate/explain.
+
+## Binaries
+- `egressguard-linux-amd64`
+- `egressguard-linux-arm64`
+- `SHA256SUMS`
+- `sbom` artifact (syft, release workflow)
 
 ## License
 MIT.
