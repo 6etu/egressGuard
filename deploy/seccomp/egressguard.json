@@ -167,32 +167,6 @@
         "writev"
       ],
       "action": "SCMP_ACT_ALLOW"
-    },
-    {
-      "names": [
-        "_llseek",
-        "_newselect",
-        "fork",
-        "fstat",
-        "getdents",
-        "lstat",
-        "open",
-        "pipe",
-        "pipe2",
-        "select",
-        "stat",
-        "vfork"
-      ],
-      "action": "SCMP_ACT_ALLOW",
-      "archMap": [
-        {
-          "architecture": "SCMP_ARCH_X86_64",
-          "subArchitectures": [
-            "SCMP_ARCH_X86",
-            "SCMP_ARCH_X32"
-          ]
-        }
-      ]
     }
   ]
 }
