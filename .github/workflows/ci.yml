@@ -164,7 +164,7 @@ jobs:
             || { echo "::error::compose did not render gw_priority: 100"; exit 1; }
 
       - name: generate throwaway demo TLS (admin listener)
-        run: ./deploy/compose/tls/gencert.sh
+        run: sh ./deploy/compose/tls/gencert.sh
 
       - name: build images
         run: docker compose build
