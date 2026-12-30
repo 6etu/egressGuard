@@ -2,7 +2,7 @@
 # Demo sandbox: curl + a wrapper that injects the agent token. The image
 # contains no secret: the CA is mounted read-only at runtime, the token is an
 # identity provisioned by compose.
-FROM alpine:3.20
+FROM alpine:3.25
 
 RUN apk add --no-cache curl ca-certificates \
  && mkdir -p /etc/egressguard /home/sandbox \
