@@ -62,7 +62,7 @@ Ces recettes sont de la documentation ; seul le chemin `curl` (`egress-curl`) es
 - **Faux positifs du scan d'écho** : sur un hôte lié, une réponse contenant légitimement la chaîne placeholder est bloquée fail-closed. Intentionnel (fail-closed), pas une fuite.
 - **Normalisation d'hôte** : `example.com.`, `EXAMPLE.COM` et `user@example.com` désignent le même hôte autorisé ; la policy s'applique à l'hôte normalisé.
 - **Plafond de taille de réponse** : un hôte lié renvoyant un corps plus grand que `max_body_bytes` est bloqué fail-closed.
-- **Récupération rekey** : `vault rekey` sauvegarde `master.key` et `vault.json` en `.bak`, les restaure si une écriture échoue, et **purge les `.bak` après succès** — gardez votre propre sauvegarde hors ligne avant rotation. `vault delete -id` révoque un secret ; l'un comme l'autre ne prennent effet sur un proxy en marche qu'au redémarrage.
+- **Récupération rekey** : `vault rekey` sauvegarde `master.key` et `vault.json` en `.bak`, les restaure si une écriture échoue, et **purge les `.bak` après succès** — gardez votre propre sauvegarde hors ligne avant rotation. `vault delete -id` révoque un secret ; le proxy en marche surveille `vault_file` et permute la paire vault/clé à chaud (un rechargement raté conserve la paire précédente).
 
 ## Architecture
 
@@ -163,6 +163,7 @@ Un seul document JSON. `Load()` part de `Default()`, surcharge avec le document,
 | `listen_addr` | `:8080` | Écoute du proxy. `:8080` = toutes les interfaces : correct en conteneur, à resserrer en hôte nu (note prod, §9). |
 | `admin_addr` | `127.0.0.1:9090` | Écoute admin (loopback par défaut). |
 | `admin_token` | `""` (vide) | Si non vide, exige `Authorization: Bearer <token>` sur l'admin ; **plus court que 16 caractères = refusé**. La démo Compose fixe `egtok_admin_demo` (les exports exigent donc l'en-tête) ; vide n'est sûr que sur un bind loopback. Hors loopback, le TLS admin (`EGRESS_ADMIN_TLS_CERT`/`EGRESS_ADMIN_TLS_KEY`, env uniquement) est **aussi** exigé — un token en HTTP clair refuse le démarrage. |
+| `admin_read_token` / `admin_write_token` | `""` (vide) | Séparation optionnelle des rôles : `admin_read_token` n'autorise que les GET ; `admin_write_token` autorise aussi les POST mutantes. L'ancien `admin_token` reste un token d'écriture ; tous exigent ≥ 16 caractères. |
 | `ca_file` | `""` (aucun défaut codé) | Chemin de l'AC persistée. Définir explicitement : `data/ca.pem` (local), `/ca/ca.pem` (Compose). |
 | `allowed_connect_ports` | `[443]` | Ports CONNECT autorisés. Liste vide = refus de démarrer. Hors 1-65535 = refus. |
 | `max_body_bytes` | `8388608` (`8 << 20`) | Taille maximale du corps. Au-delà, requête rejetée (fail-closed). |
@@ -221,7 +222,7 @@ Source : `internal/policy/policy.go` (`Set`, `Agent`, `Rule`, `Match`, `Validate
 `allow`, `deny_no_rule`, `deny_port`, `deny_unknown_agent`, `deny_host_mismatch`, `deny_placeholder`, `deny_cleartext`, `fail_closed`. Chaque verdict est journalisé (agent, méthode, hôte, port, chemin, `req_sha256`, statut, liaison) — jamais de secret ni de valeur de placeholder.
 
 ### Reload
-Déclencheurs : fsnotify (écriture du document, debounce 250 ms), `SIGHUP`, `POST /admin/reload`, `POST /admin/policy`. Chaque rechargement est validé puis appliqué (`Set` immuable, permutée atomiquement) et sérialisé. **Seuls `policy` et `detect` sont rechargeables** — un changement d'un autre champ (token, binds, broker, audit…) est refusé avec le champ nommé, policy inchangée, `egressguard_policy_stale++`, journal d'erreur ; redémarrer le processus pour appliquer. `vault set/delete` en marche ne prennent effet qu'au redémarrage (journalisé bruyamment).
+Déclencheurs : fsnotify (écriture du document, debounce 250 ms), `SIGHUP`, `POST /admin/reload`, `POST /admin/policy`. Chaque rechargement est validé puis appliqué (`Set` immuable, permutée atomiquement) et sérialisé. **Seuls `policy` et `detect` sont rechargeables** — un changement d'un autre champ (token, binds, broker, audit…) est refusé avec le champ nommé, policy inchangée, `egressguard_policy_stale++`, journal d'erreur ; redémarrer le processus pour appliquer. `vault set/delete/rekey` prennent effet à chaud : le proxy surveille `broker.vault_file` et permute la paire vault/clé atomiquement dans `FileProvider` (un rechargement raté conserve la paire précédente) ; les bindings du broker restent non rechargeables.
 
 ### Anti-SSRF (rappel)
 IP littérales refusées ; résolution + filtrage des plages privées/loopback/link-local/CGNAT/IPv6 mapped, puis dial sur l'IP validée ; redirections non suivies ; chaque hop repasse par la policy.
@@ -252,7 +253,7 @@ Niveau de preuve : flux et non-journalisation lus dans `broker.go` ; normalisati
 
 Source : `internal/admin/api.go`, `dashboard.go`, gardes (`main.go` : `adminHosts`, `adminOrigins`).
 
-Garde (ordre) : `Host` hors liste → `400` ; token si `admin_token` défini → `401` (`WWW-Authenticate: Bearer realm="egressguard"`) ; `Origin` étranger ou `Sec-Fetch-Site: cross-site` → `403` ; les POST mutantes exigent en outre un `Origin` ou l'en-tête `X-EgressGuard-Admin`. Les échecs d'auth répétés depuis une IP sont rate-limités (`429`, `Retry-After: 60`) et journalisés. Le handler supporte des rôles lecture/écriture (`Options.ReadToken`/`WriteToken` ; `admin_token` hérité = écriture) — le binaire livré ne câble aujourd'hui que le token hérité. Liste Host : `localhost`, `127.0.0.1`, `::1` + hôte configuré. Toutes les réponses admin portent `X-Content-Type-Options: nosniff` et `Cache-Control: no-store`.
+Garde (ordre) : `Host` hors liste → `400` ; token si `admin_token` défini → `401` (`WWW-Authenticate: Bearer realm="egressguard"`) ; `Origin` étranger ou `Sec-Fetch-Site: cross-site` → `403` ; les POST mutantes exigent en outre un `Origin` ou l'en-tête `X-EgressGuard-Admin`. Les échecs d'auth répétés depuis une IP sont rate-limités (`429`, `Retry-After: 60`) et journalisés. Le handler supporte des rôles lecture/écriture, câblés via `admin_read_token` / `admin_write_token` (`admin_token` hérité = écriture). Liste Host : `localhost`, `127.0.0.1`, `::1` + hôte configuré. Toutes les réponses admin portent `X-Content-Type-Options: nosniff` et `Cache-Control: no-store`.
 
 Endpoints :
 - `GET /healthz` → `ok`

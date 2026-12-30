@@ -23,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fail-closed writes; chain resumes from the last line of an existing file.
 - Seccomp profile `deploy/seccomp/egressguard.json`, applied to the proxy
   service in Compose and to the hardened CI smoke.
+- Live vault reload: the proxy watches `broker.vault_file` (and reloads on
+  SIGHUP / admin reload too), re-reads `master_key_file` + `vault_file` and
+  swaps the pair atomically in `broker.FileProvider` — `vault set`, `vault
+  delete` and `vault rekey` now take effect without a restart (a failed
+  reload keeps the previous pair, fail-closed).
+- `admin_read_token` and `admin_write_token` config keys: read-only vs
+  mutating admin access wired in the shipped binary (legacy `admin_token`
+  remains a write token; all tokens share the 16-character minimum).
+- Fuzz targets (`FuzzPlaceholderScan`, `FuzzNormalizeHost`) now run in CI
+  with a bounded `-fuzztime` on every push/PR.
 - `docs/HARDENING.md`, `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, this
   changelog, and a v0.7.0 entry in `RELEASE_NOTES.md`.
 - CI hardening: golangci-lint, govulncheck, gosec, coverage artifact, Trivy
@@ -59,7 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token): TLS + token are both required off loopback.
 - Dashboard no longer renders an empty table under a conforming browser
   (CSP-blocked inline script removed).
-- Short `admin_token` values (< 16 characters) are refused at load.
+- Short `admin_token` values (< 16 characters) are refused at load, and the
+  same minimum applies to `admin_read_token` / `admin_write_token`.
 - Admin auth failures are rate-limited per IP (429) and logged; mutating
   POSTs require an `Origin` or the `X-EgressGuard-Admin` header.
 - `rekey` failure paths restore `.bak` copies instead of leaving a
@@ -80,9 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Phase 1 fixes P0-1, P0-2 and P1-1…P1-14 (see `THREAT_MODEL.md` §"Phase 1
   security fixes delivered"). Residuals unchanged and assumed: no generic
   response-body DLP beyond the bound-host echo check, single-node, HTTP/1.1
-  upstream only, no live vault reload (restart required), read/write admin
-  token roles present in the handler but not yet wired as config keys,
-  strict audit-or-die counter wired in the proxy (auto-enabled when persistence is configured; no config key).
+  upstream only, strict audit-or-die counter wired in the proxy
+  (auto-enabled when persistence is configured; no config key).
+  Read/write admin tokens are now exposed as config keys and the vault is
+  reloaded live on change; broker bindings themselves remain non-reloadable.
 - Proof note: no CI run was observed while writing this entry; claims refer
   to jobs present in `ci.yml`/`release.yml` (read, not executed).
 

@@ -17,6 +17,30 @@ import (
 
 const keyLen = 32
 
+// LoadKey reads an existing 32-byte master key from path. It never creates
+// one: live reloads (vault set/delete/rekey) must fail rather than silently
+// minting a new key that cannot decrypt the vault.
+func LoadKey(path string) ([]byte, error) {
+	if path == "" {
+		return nil, errors.New("broker: master_key_file is empty")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("broker: read master key: %w", err)
+	}
+	if len(raw) != keyLen {
+		return nil, fmt.Errorf("broker: master key must be %d bytes, got %d", keyLen, len(raw))
+	}
+	// A pre-existing key file wider than 0600 is tightened (or refused
+	// when it cannot be): secrets must never sit world/group readable.
+	if fi, serr := os.Stat(path); serr == nil && fi.Mode().Perm()&0o077 != 0 {
+		if cerr := os.Chmod(path, 0o600); cerr != nil {
+			return nil, fmt.Errorf("broker: master key %s has mode %04o, refusing to use it un-tightened: %w", path, fi.Mode().Perm(), cerr)
+		}
+	}
+	return raw, nil
+}
+
 // LoadOrCreateKey reads the 32-byte master key, generating and sealing it
 // (0600) on first boot. The key never enters the sandbox.
 func LoadOrCreateKey(path string) ([]byte, error) {

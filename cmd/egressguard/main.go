@@ -108,7 +108,7 @@ func main() {
 	} else {
 		log.Printf("egressguard: WARNING mTLS is disabled: the X-EgressGuard-Agent token is spoofable by code inside the sandbox (set mtls.required=true in production)")
 	}
-	if cfg.AdminToken == "" {
+	if cfg.AdminToken == "" && cfg.AdminReadToken == "" && cfg.AdminWriteToken == "" {
 		host := cfg.AdminAddr
 		if h, _, err := net.SplitHostPort(cfg.AdminAddr); err == nil {
 			host = h
@@ -125,6 +125,7 @@ func main() {
 		log.Fatalf("egressguard: %v", err)
 	}
 	defer p.Close()
+	var vaultProvider *broker.FileProvider
 	if cfg.Broker.Enabled {
 		key, err := broker.LoadOrCreateKey(cfg.Broker.MasterKeyFile)
 		if err != nil {
@@ -134,7 +135,8 @@ func main() {
 		if err != nil {
 			log.Fatalf("egressguard: broker vault: %v", err)
 		}
-		b, err := broker.New(cfg.Broker.Bindings, &broker.FileProvider{Vault: vault, Key: key})
+		vaultProvider = &broker.FileProvider{Vault: vault, Key: key}
+		b, err := broker.New(cfg.Broker.Bindings, vaultProvider)
 		if err != nil {
 			log.Fatalf("egressguard: broker: %v", err)
 		}
@@ -147,17 +149,22 @@ func main() {
 	// (the Reloader refuses any change outside policy/detect).
 	//
 	// Vault: broker bindings are frozen by the reload check, so the provider
-	// stays valid — but the vault *contents* are read at boot. Reloading them
-	// would mean swapping broker.Broker under in-flight requests
-	// (proxy.SetBroker is a plain assignment, broker.Vault has no mutex):
-	// that race is worse than the staleness. A `vault set/delete` done while
-	// the proxy runs therefore takes effect at the next restart; say so
-	// loudly instead of pretending otherwise.
+	// pointer stays valid; the vault contents and master key are re-read from
+	// disk and swapped atomically inside FileProvider (mutex, one consistent
+	// pair per request). This is what makes `vault set/delete/rekey` live: the
+	// vault file watcher below triggers the same serialized Reload path.
+	// A failed vault reload rejects the whole reload and keeps the previous
+	// (policy, vault) pair — never a torn state.
 	apply := func(next *config.Config) error {
+		if vaultProvider != nil {
+			if err := vaultProvider.Reload(cfg.Broker.MasterKeyFile, cfg.Broker.VaultFile); err != nil {
+				return fmt.Errorf("vault reload: %w", err)
+			}
+		}
 		p.SetPolicy(&next.Policy)
 		p.SetDetection(next.Detect)
-		if next.Broker.Enabled {
-			log.Printf("egressguard: WARNING vault reloaded only at next restart (vault set/delete while running is not picked up live)")
+		if vaultProvider != nil {
+			log.Printf("egressguard: vault reloaded from disk")
 		}
 		p.Metrics().PolicyReqs.Add(1)
 		log.Printf("egressguard: policy applied (%d agents)", len(next.Policy.Agents))
@@ -175,6 +182,21 @@ func main() {
 	// same serialized, checked path as fsnotify and SIGHUP.
 	rl.SeedBaseline(cfg)
 	reload := func() error { return rl.Reload() }
+
+	// vault set/delete/rekey writes the vault file (atomic rename): watch it
+	// and go through the same serialized Reload path so the provider swaps the
+	// new (key, vault) pair live instead of waiting for a restart.
+	if cfg.Broker.Enabled {
+		stopVaultWatch, err := config.WatchFile(cfg.Broker.VaultFile, 250*time.Millisecond, func() {
+			if err := rl.Reload(); err != nil {
+				log.Printf("egressguard: vault reload rejected, keeping previous vault: %v", err)
+			}
+		})
+		if err != nil {
+			log.Fatalf("egressguard: watch vault: %v", err)
+		}
+		defer stopVaultWatch()
+	}
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -194,6 +216,8 @@ func main() {
 			AllowedHosts:   adminHosts(cfg.AdminAddr),
 			AllowedOrigins: adminOrigins(cfg.AdminAddr),
 			Token:          cfg.AdminToken,
+			ReadToken:      cfg.AdminReadToken,
+			WriteToken:     cfg.AdminWriteToken,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -411,8 +435,8 @@ func runVault(cfgPath string, args []string) {
 			log.Fatal("vault delete: -id is required")
 		}
 		// Delete on an unknown id errors (fail-closed): a typo must never
-		// look like a successful revocation. The running proxy keeps its
-		// boot-time vault copy until restart — see apply.
+		// look like a successful revocation. The atomic write below is seen
+		// by a running proxy's vault watcher, which reloads the pair live.
 		if err := vault.Delete(*id); err != nil {
 			log.Fatalf("vault delete: %v", err)
 		}

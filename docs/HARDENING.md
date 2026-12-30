@@ -108,14 +108,14 @@ asserts.)
 Behaviour, not code: the admin handler's `Options` (internal/admin) define
 three token slots.
 
-- **Legacy `Token`** — the shipped binary wires `admin_token` here. It
-  counts as a **write** token (full access, including mutating
-  `POST /admin/*`).
-- **`ReadToken`** — read-only: GET routes (dashboard data, exports,
+- **Legacy `admin_token`** — the shipped binary wires it as a **write**
+  token (full access, including mutating `POST /admin/*`).
+- **`admin_read_token`** — read-only: GET routes (dashboard data, exports,
   `/policy`, `/agents`, `/metrics`, `/healthz`).
-- **`WriteToken`** — full access including mutating POSTs. If both legacy
-  and explicit tokens are set, the explicit ones take precedence for their
-  role and the legacy token still counts as write.
+- **`admin_write_token`** — full access including mutating POSTs. If legacy
+  and explicit tokens are set together, the explicit ones take precedence
+  for their role and the legacy token still counts as write. All configured
+  tokens share the 16-character minimum.
 
 Enforcement details (all in the guard, same for every role):
 
@@ -132,14 +132,12 @@ Enforcement details (all in the guard, same for every role):
 - A non-empty token shorter than **16 characters** is refused at config
   load (`MinAdminTokenLen`).
 
-**Honest limit:** the shipped binary exposes **only the legacy token**
-(`admin_token` in JSON). There are no `admin_read_token`/`admin_write_token`
-config keys yet; the read/write split is available to programs embedding
-`admin.Handler` via `Options`. Do not document or rely on separate
-read/write tokens in a deployed binary until config keys exist. Likewise,
-a **loopback admin with no token at all** remains reachable by any local
-process (assumed residual P1-12); mutating POSTs still require an `Origin`
-or the `X-EgressGuard-Admin` custom header even then.
+The three JSON keys (`admin_token`, `admin_read_token`,
+`admin_write_token`) are non-reloadable: changing them requires a restart
+(a reload refuses the change and names the field). A **loopback admin with
+no token at all** remains reachable by any local process (assumed residual
+P1-12); mutating POSTs still require an `Origin` or the
+`X-EgressGuard-Admin` custom header even then.
 
 ## 4. Master-key rotation (`vault rekey`)
 
@@ -161,9 +159,11 @@ Semantics as implemented:
   rotating, take your own backup of `master.key` + `vault.json` (0600,
   offline) — after a successful rekey there is nothing on disk to restore
   from except that external backup.
-- A running proxy keeps its **boot-time** vault/key copy: restart the proxy
-  after rekey (and after `vault set`/`delete`) or substitutions keep using
-  the old material. The proxy logs this loudly on reload.
+- The running proxy reloads the vault live: it watches `broker.vault_file`
+  (and also reloads on SIGHUP / admin reload), re-reads `master_key_file` +
+  `vault_file`, and swaps the pair atomically in `FileProvider`. A failed
+  reload (corrupt vault, missing key) keeps the previous pair active and is
+  logged; restart if you need to be sure the running process saw your edit.
 - Restore procedure (only from your external backup): stop the proxy,
   restore both files together (key and vault are a pair — restoring one
   without the other yields an unreadable vault), `chmod 0600`, restart,
@@ -178,9 +178,9 @@ egressguard vault delete -config /etc/egressguard/config.json -id gh_token
 
 - Unknown id = hard error (fail-closed): a typo never looks like a
   successful revocation.
-- Takes effect on the running proxy only at **restart** (boot-time vault
-  copy). There is no live reload of vault contents; this is deliberate
-  (swapping the broker under in-flight requests would race).
+- Takes effect live: the proxy reloads the vault on file change (and on
+  SIGHUP / admin reload), so the deleted secret stops resolving on the next
+  request. Requests already in flight keep the copy they resolved.
 
 ## 6. CA rotation (full regeneration)
 
@@ -204,8 +204,10 @@ There is no planned double-root overlap in the current code: rotation is a
 
 - [ ] **Admin bind**: loopback, **or** non-loopback with
       `EGRESS_ADMIN_TLS_CERT`+`EGRESS_ADMIN_TLS_KEY` set (env only) and a
-      ≥16-char `admin_token`. Never `EGRESS_INSECURE_ALLOW_OPEN_ADMIN` in
-      prod. Confirm with `egressguard validate`.
+      ≥16-char admin token (`admin_token`, or the split
+      `admin_read_token`/`admin_write_token`). Never
+      `EGRESS_INSECURE_ALLOW_OPEN_ADMIN` in prod. Confirm with
+      `egressguard validate`.
 - [ ] **MTLS harness present**: `mtls.required=true` with a real
       `client_dir`; every sandbox mounts **only its own** per-agent volume.
       Smoke: cross-agent cert/token mismatch is refused (covered by tests
