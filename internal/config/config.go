@@ -35,6 +35,8 @@ type Config struct {
 	ListenAddr             string `json:"listen_addr"`
 	AdminAddr              string `json:"admin_addr"`
 	AdminToken             string `json:"admin_token"`
+	AdminReadToken         string `json:"admin_read_token"`
+	AdminWriteToken        string `json:"admin_write_token"`
 	InsecureAllowOpenAdmin bool   `json:"-"`
 	// AdminTLSCert/AdminTLSKey are env-only (EGRESS_ADMIN_TLS_CERT/KEY, wired
 	// by main): a cert path committed in the document would be the same
@@ -133,10 +135,19 @@ func (c *Config) Validate() error {
 	if c.UpstreamTimeoutSeconds > MaxUpstreamTimeoutSeconds {
 		return fmt.Errorf("upstream_timeout_seconds %d exceeds the %ds ceiling", c.UpstreamTimeoutSeconds, MaxUpstreamTimeoutSeconds)
 	}
-	// An empty admin_token stays legal here (loopback-only posture is a
+	// Empty admin tokens stay legal here (loopback-only posture is a
 	// ValidateStartup concern); a *short* one is a false sense of security.
-	if c.AdminToken != "" && len(c.AdminToken) < MinAdminTokenLen {
-		return fmt.Errorf("admin_token is %d characters: refusing a token shorter than %d characters", len(c.AdminToken), MinAdminTokenLen)
+	for _, tok := range []struct {
+		key string
+		val string
+	}{
+		{"admin_token", c.AdminToken},
+		{"admin_read_token", c.AdminReadToken},
+		{"admin_write_token", c.AdminWriteToken},
+	} {
+		if tok.val != "" && len(tok.val) < MinAdminTokenLen {
+			return fmt.Errorf("%s is %d characters: refusing a token shorter than %d characters", tok.key, len(tok.val), MinAdminTokenLen)
+		}
 	}
 	// A security tool must not silently accept a non-loopback bind with
 	// upstream verification disabled: that combination is a debugging aid and
@@ -178,8 +189,8 @@ func (c *Config) AdminTLSConfigured() bool {
 func (c *Config) ValidateStartup() error {
 	if !isLoopbackBind(c.AdminAddr) && !c.InsecureAllowOpenAdmin {
 		switch {
-		case c.AdminToken == "":
-			return fmt.Errorf("admin_token is empty and admin_addr %q is not loopback: set admin_token, or set insecure_allow_open_admin: true to allow an open admin API", c.AdminAddr)
+		case !c.hasAdminToken():
+			return fmt.Errorf("admin_token is empty and admin_addr %q is not loopback: set admin_token (or admin_read_token/admin_write_token), or set insecure_allow_open_admin: true to allow an open admin API", c.AdminAddr)
 		case !c.AdminTLSConfigured():
 			// A bearer token over plaintext HTTP is sniffable by anyone on
 			// the path: off-loopback the admin API needs TLS *and* a token.
@@ -190,6 +201,11 @@ func (c *Config) ValidateStartup() error {
 		return fmt.Errorf("mtls.required is false and listen_addr %q is not loopback: set mtls.required: true, or set mtls.insecure_allow_disabled: true to allow it", c.ListenAddr)
 	}
 	return nil
+}
+
+// hasAdminToken reports whether any admin bearer token is configured.
+func (c *Config) hasAdminToken() bool {
+	return c.AdminToken != "" || c.AdminReadToken != "" || c.AdminWriteToken != ""
 }
 
 // isLoopbackBind reports whether addr binds only the loopback interface.

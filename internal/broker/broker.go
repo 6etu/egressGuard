@@ -51,14 +51,43 @@ type Provider interface {
 	Get(ctx context.Context, id string) (string, error)
 }
 
-// FileProvider reads secrets from the encrypted vault.
+// FileProvider reads secrets from the encrypted vault. The vault and key are
+// guarded so a live reload can swap both atomically while requests are in
+// flight: each Get sees one consistent (vault, key) pair, never a mix.
 type FileProvider struct {
+	mu    sync.RWMutex
 	Vault *Vault
 	Key   []byte
 }
 
 func (f *FileProvider) Get(_ context.Context, id string) (string, error) {
-	return f.Vault.Get(f.Key, id)
+	f.mu.RLock()
+	v, k := f.Vault, f.Key
+	f.mu.RUnlock()
+	if v == nil {
+		return "", fmt.Errorf("broker: secret %q: vault not loaded", id)
+	}
+	return v.Get(k, id)
+}
+
+// Reload re-reads the master key and vault from disk and swaps them atomically.
+// It is fail-closed: on any read/parse error the previously loaded pair stays
+// active. The key is never created here (LoadKey, not LoadOrCreateKey): a
+// missing key after a rotation is an error, not a fresh vault.
+func (f *FileProvider) Reload(keyPath, vaultPath string) error {
+	key, err := LoadKey(keyPath)
+	if err != nil {
+		return err
+	}
+	v, err := LoadVault(vaultPath)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.Vault = v
+	f.Key = key
+	f.mu.Unlock()
+	return nil
 }
 
 // Broker holds the compiled bindings. It is immutable after New.

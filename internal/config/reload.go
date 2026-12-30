@@ -182,6 +182,8 @@ func checkReloadable(old, next *Config) error {
 		{"listen_addr", old.ListenAddr, next.ListenAddr},
 		{"admin_addr", old.AdminAddr, next.AdminAddr},
 		{"admin_token", old.AdminToken, next.AdminToken},
+		{"admin_read_token", old.AdminReadToken, next.AdminReadToken},
+		{"admin_write_token", old.AdminWriteToken, next.AdminWriteToken},
 		{"ca_file", old.CAFile, next.CAFile},
 		{"allowed_connect_ports", old.AllowedConnectPorts, next.AllowedConnectPorts},
 		{"max_body_bytes", old.MaxBodyBytes, next.MaxBodyBytes},
