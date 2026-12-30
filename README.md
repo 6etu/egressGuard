@@ -62,7 +62,7 @@ These recipes are documentation; only the `curl` path (`egress-curl`) is exercis
 - **Echo scan false positives**: on a host with a binding, a response that legitimately contains the placeholder string is blocked fail-closed. Intentional (fail-closed), not a leak.
 - **Host normalization**: `example.com.`, `EXAMPLE.COM` and `user@example.com` all resolve to the same allowed host; the policy is applied to the normalized host.
 - **Response size cap**: a bound host returning a body larger than `max_body_bytes` is blocked fail-closed.
-- **Rekey recovery**: `vault rekey` backs up `master.key` and `vault.json` to `.bak`, restores them if a write fails, and **purges the `.bak` copies on success** — keep your own offline backup before rotating. `vault delete -id` revokes a secret; both take effect on a running proxy only at restart.
+- **Rekey recovery**: `vault rekey` backs up `master.key` and `vault.json` to `.bak`, restores them if a write fails, and **purges the `.bak` copies on success** — keep your own offline backup before rotating. `vault delete -id` revokes a secret; the running proxy watches `vault_file` and swaps the new vault/key pair live (a failed reload keeps the previous pair).
 
 ## Architecture
 
@@ -163,6 +163,7 @@ A single JSON document. `Load()` starts from `Default()`, overlays the document,
 | `listen_addr` | `:8080` | Proxy listen address. `:8080` = all interfaces: correct in a container, tighten on a bare host (prod note, §9). |
 | `admin_addr` | `127.0.0.1:9090` | Admin listen address (loopback by default). |
 | `admin_token` | `""` (empty) | If non-empty, requires `Authorization: Bearer <token>` on the admin API; **shorter than 16 characters = refused**. The compose demo sets `egtok_admin_demo` (so exports need the header); empty is only safe on a loopback bind. Off loopback, admin TLS (`EGRESS_ADMIN_TLS_CERT`/`EGRESS_ADMIN_TLS_KEY`, env only) is **also** required — a token over plaintext HTTP refuses to start. |
+| `admin_read_token` / `admin_write_token` | `""` (empty) | Optional role split: `admin_read_token` allows GET routes only; `admin_write_token` allows mutating POSTs too. Legacy `admin_token` still counts as write; all tokens need ≥ 16 characters. |
 | `ca_file` | `""` (no coded default) | Path to the persisted CA. Set it explicitly: `data/ca.pem` (local), `/ca/ca.pem` (compose). |
 | `allowed_connect_ports` | `[443]` | Allowed CONNECT ports. Empty list = refuse to start. Out of 1-65535 = refuse. |
 | `max_body_bytes` | `8388608` (`8 << 20`) | Maximum body size. Above it, request rejected (fail-closed). |
@@ -221,7 +222,7 @@ Source: `internal/policy/policy.go` (`Set`, `Agent`, `Rule`, `Match`, `Validate`
 `allow`, `deny_no_rule`, `deny_port`, `deny_unknown_agent`, `deny_host_mismatch`, `deny_placeholder`, `deny_cleartext`, `fail_closed`. Each verdict is logged (agent, method, host, port, path, `req_sha256`, status, binding) — never a secret or a placeholder value.
 
 ### Reload
-Triggers: fsnotify (document write, 250 ms debounce), `SIGHUP`, `POST /admin/reload`, `POST /admin/policy`. Each reload is validated then applied (`Set` immutable, swapped atomically) and serialized. **Only `policy` and `detect` are reloadable** — a change to any other field (token, binds, broker, audit…) is refused with the field named, policy unchanged, `egressguard_policy_stale++`, error log; restart the process to apply such changes. `vault set/delete` while running likewise apply only at restart (logged loudly).
+Triggers: fsnotify (document write, 250 ms debounce), `SIGHUP`, `POST /admin/reload`, `POST /admin/policy`. Each reload is validated then applied (`Set` immutable, swapped atomically) and serialized. **Only `policy` and `detect` are reloadable** — a change to any other field (token, binds, broker, audit…) is refused with the field named, policy unchanged, `egressguard_policy_stale++`, error log; restart the process to apply such changes. `vault set/delete/rekey` do take effect live: the proxy watches `broker.vault_file` and swaps the vault/key pair atomically in `FileProvider` (failed reload keeps the previous pair); broker bindings themselves remain non-reloadable.
 
 ### Anti-SSRF (recap)
 Literal IPs refused; resolution + filtering of private/loopback/link-local/CGNAT/mapped-IPv6 ranges, then dial the validated IP; redirects not followed; each hop re-evaluated by policy.
@@ -252,7 +253,7 @@ Proof level: flow and non-logging read in `broker.go`; placeholder normalization
 
 Source: `internal/admin/api.go`, `dashboard.go`, guards (`main.go`: `adminHosts`, `adminOrigins`).
 
-Guard (order): `Host` not in the list → `400`; token if `admin_token` set → `401` (`WWW-Authenticate: Bearer realm="egressguard"`); foreign `Origin` or `Sec-Fetch-Site: cross-site` → `403`; mutating POSTs additionally require an `Origin` or the `X-EgressGuard-Admin` header. Repeated auth failures from one IP are rate-limited (`429`, `Retry-After: 60`) and logged. The handler supports read/write token roles (`Options.ReadToken`/`WriteToken`; legacy `admin_token` = write) — the shipped binary wires only the legacy token today. Host list: `localhost`, `127.0.0.1`, `::1` + the configured host. All admin responses carry `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
+Guard (order): `Host` not in the list → `400`; token if `admin_token` set → `401` (`WWW-Authenticate: Bearer realm="egressguard"`); foreign `Origin` or `Sec-Fetch-Site: cross-site` → `403`; mutating POSTs additionally require an `Origin` or the `X-EgressGuard-Admin` header. Repeated auth failures from one IP are rate-limited (`429`, `Retry-After: 60`) and logged. The handler supports read/write token roles, wired via `admin_read_token` / `admin_write_token` (legacy `admin_token` = write). Host list: `localhost`, `127.0.0.1`, `::1` + the configured host. All admin responses carry `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 
 Endpoints:
 - `GET /healthz` → `ok`

@@ -29,14 +29,16 @@ document, the vault, or the host network.
   Startup refusals).
 
 ## Startup refusals (fail-closed at boot)
-- `admin_token` empty **and** `admin_addr` non-loopback → refuse to start,
+- no admin token (`admin_token`, `admin_read_token`, `admin_write_token` all
+  empty) **and** `admin_addr` non-loopback → refuse to start,
   unless `EGRESS_INSECURE_ALLOW_OPEN_ADMIN=true` (env only, loudly logged).
 - `admin_addr` non-loopback **and no admin TLS** → refuse to start, **even
   with a token**: a bearer token over plaintext HTTP is sniffable on the path.
   Admin TLS is wired by env only — `EGRESS_ADMIN_TLS_CERT` **and**
   `EGRESS_ADMIN_TLS_KEY` (both or neither; one alone is fatal). Setting
   `admin_tls_cert`/`admin_tls_key` in the JSON document is rejected at load.
-- `admin_token` shorter than **16 characters** (when non-empty) → refuse.
+- `admin_token`, `admin_read_token` or `admin_write_token` shorter than
+  **16 characters** (when non-empty) → refuse.
 - `mtls.required=false` **and** `listen_addr` non-loopback → refuse to start,
   unless `EGRESS_MTLS_INSECURE_ALLOW_DISABLED=true` (env only).
 - `upstream_insecure_skip_verify` on a non-loopback bind → refuse to start
@@ -107,9 +109,12 @@ One line each; identifiers are those of `docs/IMPROVEMENT_PLAN.md` §2.
   and the `.bak` copies are **purged after a successful rekey** — the old
   master key no longer lingers on disk.
 - **P1-7** Secrets can be revoked without code changes: `vault delete -id`
-  exists (unknown id = hard error, never a fake success). Honest limit: the
-  running proxy keeps its boot-time vault copy, so set/delete take effect at
-  the next restart (the proxy logs this loudly on reload).
+  exists (unknown id = hard error, never a fake success). The running proxy
+  watches `broker.vault_file` and also reloads on SIGHUP / admin reload: it
+  re-reads `master_key_file` + `vault_file` and swaps the pair atomically
+  inside `broker.FileProvider`, so `set`/`delete`/`rekey` take effect live.
+  A failed reload keeps the previous pair (fail-closed); broker bindings
+  stay non-reloadable.
 - **P1-8** Secret-bearing writes are atomic temp-file + fsync + rename with
   explicit modes, shared with the certificate writer.
 - **P1-9** CA loading validates the pair (cert/key must coexist; expiry is
@@ -118,11 +123,10 @@ One line each; identifiers are those of `docs/IMPROVEMENT_PLAN.md` §2.
 - **P1-10** Vault ciphertexts are bound by AES-GCM AAD to their `secret_id`:
   a ciphertext permuted between ids no longer decrypts.
 - **P1-11** Stronger admin secret model: minimum token length (16), read/write
-  roles in the admin handler `Options` (legacy `admin_token` = write),
-  per-IP auth rate-limit (429 after repeated failures), failures logged.
-  Honest limit: the binary wires only the legacy token today; the read/write
-  split is available to embedders of `admin.Handler`, not yet exposed as
-  config keys (see `docs/HARDENING.md`).
+  roles wired as config keys `admin_read_token` (GET routes) and
+  `admin_write_token` (mutating POSTs too), with the legacy `admin_token`
+  still accepted as a write token; per-IP auth rate-limit (429 after
+  repeated failures), failures logged.
 - **P1-12** Mutating admin POSTs require an `Origin` or the custom
   `X-EgressGuard-Admin` header even without a token. Residual, assumed: a
   loopback admin with **no** token remains reachable by any local process
@@ -130,9 +134,10 @@ One line each; identifiers are those of `docs/IMPROVEMENT_PLAN.md` §2.
 - **P1-13** Audit gained integrity and durability: optional JSONL persistence
   (off by default) with a SHA-256 hash-chain (`seq`/`prev_hash`/`hash`),
   alerts persisted alongside entries, `fsync` on deny/fail-closed writes,
-  path truncated to the first segment. A strict "audit-or-die" counter exists
-  in the audit logger but is **not wired to a config key in the binary yet**
-  — poll `PersistenceFailures()` if you embed the logger.
+  path truncated to the first segment. The proxy activates strict
+  "audit-or-die" automatically whenever `audit.persist_file` is set: once a
+  persisted write fails, allowed requests are refused (covered by
+  `TestStrictAuditFailClosesAllowedRequest`).
 - **P1-14** CI/supply-chain hardening present in the workflows: `golangci-lint`,
   `govulncheck`, `gosec`, coverage upload, Trivy image scan, SBOM (syft) on
   release, SHA-pinned actions, minimal `permissions:`, timeouts, Dependabot,
@@ -153,8 +158,9 @@ One line each; identifiers are those of `docs/IMPROVEMENT_PLAN.md` §2.
 - **No QUIC / HTTP/2 upstream**: HTTP/1.1 forced; `close_notify` always sent.
   Unchanged and assumed.
 - **Single-node**, Compose >= 2.33. Unchanged and assumed.
-- **No live vault reload**: `vault set`/`delete` while running apply at the
-  next restart (see P1-7); reloads may only change `policy` and `detect`.
+- **No live broker rebinding**: vault contents and the master key reload
+  live (see P1-7), but changing `broker.bindings`/paths still requires a
+  restart; config reloads may only change `policy` and `detect`.
 
 ## History of corrected limits
 - **v0.2**: the query string is no longer logged (`query_sha256`).

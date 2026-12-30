@@ -114,8 +114,8 @@ flowchart LR
     R --> L["config.Load<br/>strict decode, bounded read"]
     L --> C{"only policy/detect changed<br/>vs baseline?"}
     C -- "no → refused, field named" --> REJ["OnReject: policy_stale++<br/>running policy untouched"]
-    C -- "yes" --> AP["apply: SetPolicy + SetDetection<br/>Set swapped atomically"]
-    AP --> NOTE["vault contents NOT reloaded<br/>restart required (warned loudly)"]
+    C -- "yes" --> AP["apply: reload vault/key pair<br/>(FileProvider, atomic) + SetPolicy + SetDetection"]
+    FS2["vault_file watcher (250 ms debounce)"] --> R
 ```
 
 `POST /admin/policy` (write token) applies a caller-supplied policy
@@ -157,7 +157,7 @@ by size with a bounded file count; a rotation failure is journalled as a
 | Upstream → sandbox | A hostile or echoing upstream | On bound hosts: full response scan (headers/trailers/body, gzip-aware) for the substituted secret/placeholder before delivery; otherwise size caps + fail-closed | **No generic DLP**: a re-encoded secret or an unbound-host leak still passes |
 | Proxy → logs/audit | Readers of logs, CSV, dashboard | Path truncated to first segment; query only as SHA-256; errors as fixed strings; never secret/placeholder values | First segment itself is visible by design (debuggability) |
 | Disk (`/data`, `/ca`, audit dir) | Whoever can write these files/volumes | AES-256-GCM with AAD bound to `secret_id`; atomic temp+fsync+rename writes; CA pair validation (no orphan regeneration); hash-chained audit | File/entropy protection outside the proxy (volume perms, host hardening) is the operator's job |
-| Admin → browser/local | Remote pages (rebinding/CSRF), local processes, network observers | Host allowlist, bearer auth (rate-limited, constant-time), Origin/custom-header checks, security headers; TLS mandatory off loopback | Loopback admin with **no** token is reachable by any local process; read/write token split exists in the handler but is not yet wired as binary config |
+| Admin → browser/local | Remote pages (rebinding/CSRF), local processes, network observers | Host allowlist, bearer auth (rate-limited, constant-time), Origin/custom-header checks, security headers; TLS mandatory off loopback; read/write split wired as `admin_read_token`/`admin_write_token` | Loopback admin with **no** token is reachable by any local process |
 | Supply chain | Images, actions, dependencies | SHA-pinned actions/images, Trivy on the built image, SBOM on release, govulncheck/gosec/golangci-lint, seccomp profile on the proxy service | Binary signing (cosign) is a TODO in `release.yml`; not audited by a third party |
 
 Deployment assumption underneath all of the above: the sandbox sits on an
